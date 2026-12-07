@@ -1,8 +1,0 @@
-Atlas File Manager vous aide à parcourir et organiser vos fichiers sous Windows. Ouvrez des dossiers dans des onglets, comparez des emplacements dans des volets séparés et choisissez une vue en détails, grille ou colonnes.
-
-• Onglets et volets séparés
-• Vues en détails, grille et colonnes
-• Recherche de fichiers et filtres de dossiers
-• Aperçu des formats compatibles
-• Visualisation du stockage et examen avant nettoyage
-• Renommage par lots avec modèles et numérotation

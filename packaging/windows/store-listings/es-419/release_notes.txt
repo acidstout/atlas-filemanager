@@ -1,8 +1,0 @@
-Atlas File Manager te ayuda a explorar, organizar y administrar archivos en Windows. Abre carpetas en pestañas, compara ubicaciones en paneles divididos y elige una vista de detalles, cuadrícula o columnas.
-
-• Pestañas y paneles divididos
-• Vistas de detalles, cuadrícula y columnas
-• Búsqueda de archivos y filtros por carpeta
-• Vistas previas de formatos compatibles
-• Mapa de uso del disco y revisión de limpieza
-• Renombrado por lotes con patrones y numeración

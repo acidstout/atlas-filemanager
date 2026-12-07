@@ -1,8 +1,0 @@
-Atlas File Manager hjälper dig att bläddra bland och ordna filer i Windows. Öppna mappar i flikar, jämför platser i delade paneler och välj detalj-, rutnäts- eller kolumnvy.
-
-• Flikar och delade paneler
-• Detalj-, rutnäts- och kolumnvyer
-• Filsökning och mappfilter
-• Förhandsvisning av format som stöds
-• Visa diskutrymme och granska rensning
-• Byt namn på flera filer med mönster och numrering

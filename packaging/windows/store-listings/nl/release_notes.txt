@@ -1,8 +1,0 @@
-Atlas File Manager helpt bij het bekijken en ordenen van bestanden in Windows. Open mappen in tabbladen, vergelijk locaties in gesplitste panelen en kies een detail-, raster- of kolomweergave.
-
-• Tabbladen en gesplitste panelen
-• Detail-, raster- en kolomweergaven
-• Bestanden zoeken en mappen filteren
-• Voorbeelden van ondersteunde bestandsindelingen
-• Schijfgebruik bekijken en opschoning beoordelen
-• Meerdere bestanden hernoemen met patronen en nummering

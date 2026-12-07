@@ -1,8 +1,0 @@
-Atlas File Manager hilft beim Durchsuchen und Organisieren von Dateien unter Windows. Öffnen Sie Ordner in Tabs, vergleichen Sie Speicherorte in geteilten Ansichten und wählen Sie eine Detail-, Raster- oder Spaltenansicht.
-
-• Tabs und geteilte Ansichten
-• Detail-, Raster- und Spaltenansichten
-• Dateisuche und Ordnerfilter
-• Vorschau unterstützter Dateiformate
-• Speicherplatzübersicht und Prüfung vor der Bereinigung
-• Stapelumbenennung mit Mustern und Nummerierung

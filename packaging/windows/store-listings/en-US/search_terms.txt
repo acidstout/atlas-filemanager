@@ -1,7 +1,0 @@
-file manager
-explorer
-disk cleanup
-tabs
-dual pane
-fast file search
-privacy

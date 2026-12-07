@@ -1,8 +1,0 @@
-Atlas File Manager aiuta a esplorare e organizzare i file su Windows. Apri le cartelle in schede, confronta le posizioni in pannelli divisi e scegli la vista dettagli, griglia o colonne.
-
-• Schede e pannelli divisi
-• Viste dettagli, griglia e colonne
-• Ricerca di file e filtri per cartella
-• Anteprime dei formati supportati
-• Visualizzazione dello spazio e revisione della pulizia
-• Rinomina in blocco con modelli e numerazione

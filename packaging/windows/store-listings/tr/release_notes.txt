@@ -1,8 +1,0 @@
-Atlas File Manager, Windows üzerinde dosyaları gezmenize ve düzenlemenize yardımcı olur. Klasörleri sekmelerde açın, konumları bölünmüş panellerde karşılaştırın ve ayrıntı, ızgara veya sütun görünümünü seçin.
-
-• Sekmeler ve bölünmüş paneller
-• Ayrıntı, ızgara ve sütun görünümleri
-• Dosya arama ve klasör filtreleri
-• Desteklenen dosya biçimlerinin önizlemesi
-• Disk kullanımı görünümü ve temizlik incelemesi
-• Desen ve numaralandırma ile toplu ad değiştirme

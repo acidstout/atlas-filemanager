@@ -1,8 +1,0 @@
-Atlas File Manager giúp bạn duyệt và sắp xếp tệp trên Windows. Mở thư mục trong các tab, so sánh vị trí bằng khung chia và chọn chế độ chi tiết, lưới hoặc cột.
-
-• Tab và khung chia
-• Chế độ xem chi tiết, lưới và cột
-• Tìm kiếm tệp và lọc thư mục
-• Xem trước các định dạng được hỗ trợ
-• Hiển thị dung lượng đĩa và xem xét dọn dẹp
-• Đổi tên hàng loạt bằng mẫu và đánh số

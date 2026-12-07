@@ -1,255 +1,179 @@
-<div align="center">
-  <a href="https://atlasnative.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/hero-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.webp"><img src="docs/images/readme/hero-dark.webp" alt="Atlas file manager window" width="100%"></picture></a>
-  <br>
-  <h3>The file manager at the speed of thought.</h3>
-  <p>Native, GPU-accelerated and local-first — built with Rust and GPUI for Windows and Linux.</p>
-  <p><sub><b>English</b> · <a href="docs/i18n/README.es.md">Español</a> · <a href="docs/i18n/README.zh-CN.md">简体中文</a> · <a href="docs/i18n/README.zh-TW.md">繁體中文</a> · <a href="docs/i18n/README.ja.md">日本語</a> · <a href="docs/i18n/README.ko.md">한국어</a> · <a href="docs/i18n/README.de.md">Deutsch</a> · <a href="docs/i18n/README.fr.md">Français</a> · <a href="docs/i18n/README.pt-BR.md">Português (Brasil)</a> · <a href="docs/i18n/README.ru.md">Русский</a></sub></p>
-  <p>
-    <a href="https://apps.microsoft.com/detail/9MX95D1GDMR3">Microsoft Store</a>
-    &nbsp;&nbsp;·&nbsp;&nbsp;
-    <a href="#install">Linux</a>
-    &nbsp;&nbsp;·&nbsp;&nbsp;
-    <a href="https://atlasnative.com">Website</a>
-    &nbsp;&nbsp;·&nbsp;&nbsp;
-    <a href="https://atlasnative.com/benchmarks">Benchmarks</a>
-    &nbsp;&nbsp;·&nbsp;&nbsp;
-    <a href="https://discord.gg/aeAvQ27bgG">Discord</a>
-  </p>
-</div>
+# Hyas
 
-<br>
+**A native Win32 file manager for Windows 10 and 11.** It's small, starts instantly, uses no GPU, and sits at 0 % CPU when you aren't using it.
 
-## Teaser
+In Greek myth, Hyas is a son of Atlas. The file manager is one too. It's a fork of [Atlas by neondeex](https://github.com/neondeex/atlas-filemanager) and keeps Atlas's fast Rust file-system core. The GPU user interface on top of it is replaced with the plain Windows controls that Explorer, Total Commander and Everything use. The icon shows the Hyades, the V-shaped star cluster named after Hyas's sisters.
 
-<div align="center">
-  <a href="https://atlasnative.com/media/atlas-teaser.mp4"><img src="docs/images/readme/teaser.webp" alt="Atlas teaser video" width="100%"></a>
-  <p><sub>Full 2:28 teaser with sound: <a href="https://atlasnative.com/media/atlas-teaser.mp4">1080p60 MP4</a> · <a href="https://atlasnative.com">atlasnative.com</a></sub></p>
-</div>
+---
 
-<br>
+## Why Hyas is faster than Atlas
 
-## Performance
+Atlas's core was already fast: it lists folders with large kernel queries, not per-file calls. Its slowness came from its user interface. Atlas draws everything with GPUI, a GPU renderer that repaints the **whole window on every change**: a hover, a spinner frame, a scroll step. On a gaming GPU you don't notice. On an integrated GPU, in a VM or over Remote Desktop, Atlas crawls.
 
-<p>Built on native OS primitives — <code>NtQueryDirectoryFile</code> kernel enumeration, O(1) virtualized GPU rendering, seek-penalty-aware parallel <code>CopyFile2</code>, and atomic NTFS metadata operations.</p>
+Hyas keeps the core and replaces that layer with Windows itself:
 
-<br>
+- **Only what changed gets repainted.** The file list is a virtual (owner-data) ListView. Windows asks Hyas only for the rows on screen and redraws only the rectangles that changed, so scrolling a 100,000-file folder costs no more drawing than scrolling a 10-file one.
+- **No GPU, no compositor.** Hyas uses GDI and common controls, and the text is ClearType. It runs the same on a gaming PC, a laptop iGPU, a VM or a remote session.
+- **Idle means idle.** There are no animations, no polling loops and no background services. When nothing changes, Hyas uses no CPU once settled (measured: 0 ms), and file system changes arrive as notifications from Windows.
+- **The system does the heavy lifting.** Icons come from the shell's own image list. Thumbnails and previews come from the shell's thumbnail providers and preview handlers, the same ones Explorer uses. Copy, move and delete go through `IFileOperation` with Windows' own progress and conflict dialogs.
+- **Work stays off the UI thread.** Listing, thumbnails, folder-size scans, sidebar discovery (network, WSL) and file operations all run on worker threads, so the window never freezes. Even a stopped WSL distro or a slow NAS can't block it.
+- **Much less to load.** The exe is 1.4 MB with 123 crates, against Atlas's 47.7 MB with 1,046 crates. Less code means a faster start, a quarter of the memory and a much smaller attack surface.
 
-<div align="center">
-  <a href="https://atlasnative.com/benchmarks"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/stats-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/stats-light.svg"><img src="docs/images/readme/stats-dark.svg" alt="Atlas measured Windows 11 startup and Explorer comparison benchmarks" width="100%"></picture></a>
-</div>
+### By the numbers
 
-<br>
+**What you get:**
 
-<details>
-<summary>Methodology and raw numbers (Windows 11)</summary>
+| | Atlas (upstream, GPUI) | Hyas |
+|---|---:|---:|
+| Release exe | 47.7 MB | **1.4 MB** |
+| Rust source | 153,722 lines + 303,065 vendored GPUI | **13,256 lines** |
+| Packages in `Cargo.lock` | 1,046 | **123** |
 
-<br>
+**Opening a folder with 100,000 files** (medians of 3 runs):
 
-<p>Medians across 3–5 runs on <strong>Windows 11</strong> (<code>AMD Ryzen 7 5800X</code>, <code>NVIDIA GeForce RTX 3070</code>, local NVMe SSD, release-perf build). Results vary by hardware, storage media and antivirus configuration. Full report at <a href="https://atlasnative.com/benchmarks">atlasnative.com/benchmarks</a>.</p>
-
-| Operation | Atlas | Windows Explorer | Speedup |
+| | Atlas on the GPU | Atlas without a GPU | Hyas |
 |---|---:|---:|---:|
-| Warm window open (first render / full window) | **53 ms** / **97 ms** | — | ~100 ms end-to-end |
-| Cold process launch (WARP fast-boot → GPU hot-swap) | **155 ms** | — | 161 ms with preview |
-| Raw kernel enumeration (100,000 files, `NtQueryDirectoryFile`) | **37 ms** | — | — |
-| Open & sort 100,000-file folder (full UI load) | **48 ms** | 5,000 ms+ | **100×+ faster** |
-| Same-volume move (128 MiB NTFS metadata rename) | **0.45 ms** (`<1 ms`) | 12.6 ms | **28× faster** |
-| Copy 2,000 × 4 KiB small files (parallel `CopyFile2`) | **356 ms** | 1,979 ms | **5.6× faster** |
-| Fast permanent delete (2,000 files, parallel) | **119 ms** | 617 ms | **5.2× faster** |
-| Copy 128 MiB single file (`3,360 MiB/s`) | **38 ms** | 67 ms | **1.8× faster** |
+| Window on screen | 304 ms | 162 ms | **126 ms** |
+| All 100,000 files listed and painted | 1,177 ms | 1,060 ms | **639 ms** |
+| CPU time spent getting there | 2,312 ms | 2,172 ms | **484 ms** |
+| CPU time to scroll 60 wheel notches | 938 ms | 31,656 ms | **62 ms** |
+| CPU time for 40 window resizes | 125 ms | 37,422 ms | **766 ms** |
+| Memory, working set / private | 142 / 147 MB | 150 / 121 MB | **37 / 22 MB** |
+| CPU while idle, once settled | — | — | **0 ms** |
 
-</details>
+Hyas lists and paints the folder almost twice as fast, using a fifth of the CPU and a quarter of the memory. Scrolling costs 15× less CPU than Atlas on a GPU. Without a GPU, which means software rendering as in VMs, Remote Desktop and many office PCs, scrolling costs 500× less and resizing 49× less. The one place Atlas wins is resizing on a fast GPU, because the graphics card does that drawing instead of the CPU.
 
-<br>
+**Folder sizes:** Hyas scans the sizes of every folder on the 910 GB NVMe system drive (534,480 folders) in about 7 s, with an 86 MB memory peak.
+
+**How this was measured:** on 2026-12-07 with `compare.ps1` from the benchmark scripts (kept next to the repo, not in it), on a Ryzen 7 5800X with an RTX 4070 Ti SUPER and 128 GB RAM, Windows 10 22H2. The folder is on a SATA SSD and was already cached by Windows. Hyas and Atlas ran back to back in alternating order, each with a fresh config. "Without a GPU" is the same Atlas build forced onto Windows' software renderer (WARP). The Atlas build is the upstream GPUI version of 2026-11-05. Your numbers will vary with hardware, antivirus and storage.
+
+On idle CPU: once Hyas has settled it uses no CPU at all. About 40 seconds after start, Windows retires its idle worker threads, which costs about 80 ms once. Everything else is the benchmark's direct measurement of process CPU time.
+
+### Stronger, not just faster
+
+- **Undo for real.** Renames, moves, copies, new folders and deletes all go into Hyas's own history. **Ctrl+Z** puts them back, including restoring deleted files from the Recycle Bin. That also covers drops onto a pane and the Delete, Paste and New commands of the Explorer context menu.
+- **Crash-safe previews.** Preview handlers run out of process wherever the handler supports it, so a broken PDF or Office previewer can't take the window down.
+- **Hardened loading.** DLLs load only from System32 and the folders Windows itself uses, never from the folder the exe sits in, which closes DLL planting.
+- **Fewer moving parts.** There's no sidecar process, service, driver, extension host, licence check or network call. Hyas makes no network requests of its own.
+
+---
 
 ## Features
 
-<table>
-<tr>
-<td width="50%" valign="top">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/render-views-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/render-views-light.webp"><img src="docs/images/readme/render-views-dark.webp" alt="Five views, per pane" width="100%"></picture>
-<p><strong>Five views, per pane</strong><br>Switch between Grid, List, Details, Miller columns, and Tree. Each tab and split pane remembers its own layout.</p>
-</td>
-<td width="50%" valign="top">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/render-tabs-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/render-tabs-light.webp"><img src="docs/images/readme/render-tabs-dark.webp" alt="Tabs, splits & session restore" width="100%"></picture>
-<p><strong>Tabs, splits & session restore</strong><br>Drag any tab into a horizontal or vertical split. Open tabs, split layouts, and folder paths are saved and restored automatically on relaunch (plus <kbd>Ctrl+Shift+T</kbd> to reopen closed tabs).</p>
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/render-search-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/render-search-light.webp"><img src="docs/images/readme/render-search-dark.webp" alt="Instant fuzzy search" width="100%"></picture>
-<p><strong>Instant fuzzy search</strong><br>Indexed background search finds files across millions of paths in ~9 ms with live inline previews and <kbd>Ctrl+K</kbd> folder jump.</p>
-</td>
-<td width="50%" valign="top">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/render-convert-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/render-convert-light.webp"><img src="docs/images/readme/render-convert-dark.webp" alt="Offline format conversion" width="100%"></picture>
-<p><strong>Offline format conversion</strong><br>Convert images, video, audio, and documents locally from the radial wheel without uploading a single byte.</p>
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/render-menus-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/render-menus-light.webp"><img src="docs/images/readme/render-menus-dark.webp" alt="Command palette & searchable menus" width="100%"></picture>
-<p><strong>Command palette & searchable menus</strong><br>Filter every action and shortcut instantly with <kbd>Ctrl+Shift+P</kbd>, or right-click any file and type directly including Windows shell actions.</p>
-</td>
-<td width="50%" valign="top">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/render-archives-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/render-archives-light.webp"><img src="docs/images/readme/render-archives-dark.webp" alt="Archives as folders" width="100%"></picture>
-<p><strong>Archives as folders</strong><br>Browse, search, and preview files inside ZIP, RAR, 7Z, TAR, and ISO archives without extracting first.</p>
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/render-preview-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/render-preview-light.webp"><img src="docs/images/readme/render-preview-dark.webp" alt="Quick Look & Drop Zone" width="100%"></picture>
-<p><strong>Quick Look & Drop Zone</strong><br>Press <kbd>Space</kbd> to preview images, PDFs, Office files, media, and code. Park files in the Drop Zone while navigating elsewhere.</p>
-</td>
-<td width="50%" valign="top">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/render-storage-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/render-storage-light.webp"><img src="docs/images/readme/render-storage-dark.webp" alt="Disk space & safe cleanup" width="100%"></picture>
-<p><strong>Disk space & safe cleanup</strong><br>See what fills every drive with an interactive treemap and reclaim gigabytes of clutter safely in one pass.</p>
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/render-network-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/render-network-light.webp"><img src="docs/images/readme/render-network-dark.webp" alt="Cloud, NAS & private vault" width="100%"></picture>
-<p><strong>Cloud, NAS & private vault</strong><br>Mount Google Drive, OneDrive, Dropbox, SMB, SFTP, FTP, and WebDAV in one sidebar, and lock sensitive folders behind a password.</p>
-</td>
-<td width="50%" valign="top">
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/render-themes-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/render-themes-light.webp"><img src="docs/images/readme/render-themes-dark.webp" alt="Live Light & Dark themes" width="100%"></picture>
-<p><strong>Live Light & Dark themes</strong><br>Switch built-in Light, Dark, Nord, Dracula, and Rose Pine themes with instant live preview and VS Code icon packs.</p>
-</td>
-</tr>
-</table>
+**Browsing**
+- Tabs (**Ctrl+T**, **Ctrl+W**, middle-click a folder for a new tab), and up to **four panes** side by side (**Ctrl+Shift+S**; **F6** to switch between them).
+- Explorer's **eight views**: extra large, large, medium and small icons, list, details, tiles and content (**Ctrl+Shift+1…8**). Shell thumbnails load for the visible items only.
+- A breadcrumb address bar that becomes a text box when you want to type a path (**Alt+D**, **Ctrl+L** or **F4**).
+- Filter the current folder as you type. **Enter** searches all subfolders.
+- A **preview pane** (**Alt+P**) using Windows' own preview handlers: PDF, Office, text, fonts, images, video and more.
+- Folders first, last or mixed with files; hidden files on or off; natural sorting, so `file2` comes before `file10`.
+- The window, tabs and panes come back on the next start. Or always start in a folder you choose.
 
-<details>
-<summary>Windows 11 screenshots (2560×1440)</summary>
+**Sidebar**
+- **Quick access** that you can pin, unpin and reorder.
+- **This PC** with every drive, and optionally the empty ones (no disc or card).
+- **Network**: mapped drives and the shares of each computer.
+- **Linux**: your WSL distributions.
+- A **folder tree** that loads on demand. It updates when folders change on disk, you can rename folders in it (**F2** or a slow double-click), and you can drop files onto its folders.
+- A **Recycle Bin** strip. Drop files on it to delete, or open it to restore, delete for good or empty it. The bin view adds the *Date deleted* and *Original location* columns.
+- Custom folder icons from `desktop.ini`, in the list and the tree. They update as soon as a `desktop.ini` in the open folder changes.
 
-<br>
+**File operations**
+- Cut, copy, paste, **Move to…**, **Copy to…**, delete to the Recycle Bin (**Shift+Del** for permanent), new folder (**Ctrl+Shift+N**) and rename in place (**F2**).
+- Drag and drop between panes, onto tree folders, onto the bin and to and from other applications.
+- The full Explorer context menu, including shell extensions, and **Properties** (**Alt+Enter**).
+- The undo history described above (**Ctrl+Z**, or the Restore button).
 
-<table>
-<tr>
-<td width="50%"><img src="docs/images/screenshots/atlas-store-01-split.png" alt="Split panes and tabs" width="100%"></td>
-<td width="50%"><img src="docs/images/screenshots/atlas-store-02-search.png" alt="Subfolder search with PDF preview" width="100%"></td>
-</tr>
-<tr>
-<td width="50%"><img src="docs/images/screenshots/atlas-store-03-preview-img.png" alt="Image preview pane" width="100%"></td>
-<td width="50%"><img src="docs/images/screenshots/atlas-store-04-convert.png" alt="Radial local format converter" width="100%"></td>
-</tr>
-<tr>
-<td width="50%"><img src="docs/images/screenshots/atlas-store-05-palette.png" alt="Command palette" width="100%"></td>
-<td width="50%"><img src="docs/images/screenshots/atlas-store-06-tree.png" alt="Tree view" width="100%"></td>
-</tr>
-<tr>
-<td width="50%"><img src="docs/images/screenshots/atlas-store-07-archive.png" alt="Archive browsing" width="100%"></td>
-<td width="50%"><img src="docs/images/screenshots/atlas-store-08-cloud.png" alt="Cloud and server connections" width="100%"></td>
-</tr>
-<tr>
-<td width="50%"><img src="docs/images/screenshots/atlas-store-09-theme.png" alt="Light and dark themes" width="100%"></td>
-<td width="50%"><img src="docs/images/screenshots/atlas-store-10-settings.png" alt="Settings and Win+E integration" width="100%"></td>
-</tr>
-</table>
+**Folder sizes**
+- Sizes for every folder in the list, from a scan of the whole drive. When Hyas runs as administrator it reads the NTFS master file table directly. Otherwise it walks the drive in parallel with large directory reads.
+- Scans start automatically on SSD and NVMe drives (optional), or on request from the toolbar.
+- Sizes stay correct after copies, moves, deletes, renames, undo and **Refresh**. Opening a folder quietly recounts it, which also picks up changes made outside Hyas.
 
-</details>
+**Look and language**
+- Light and dark themes, or follow Windows, including dark title bars, lists, scroll bars and the options dialog.
+- English and German, matching the Windows display language by default. Shell texts come from Windows itself.
+- Per-monitor DPI awareness, so everything stays sharp on mixed-DPI setups, and toolbar icons drawn from Segoe MDL2 with proper alpha blending.
 
-<br>
+### Keyboard shortcuts
 
-## Install
-
-### Windows 10 / 11
-
-- **Microsoft Store (recommended):** [Get Atlas on the Microsoft Store](https://apps.microsoft.com/detail/9MX95D1GDMR3) — free, auto-updating, with opt-in <kbd>Win+E</kbd> integration that cleanly restores File Explorer on uninstall.
-
-### Linux (`x86_64`)
-
-Signed native repositories for APT, DNF, Pacman, and Zypper, plus AUR, AppImage, and Nix:
-
-```bash
-# Universal installer (APT · DNF · Pacman · Zypper)
-curl -fsSL https://neondeex.github.io/atlas-filemanager/install-linux.sh | sudo bash
-```
-
-```bash
-# Arch Linux (AUR)
-paru -S atlas-filemanager-bin
-```
-
-- **AppImage & tarballs:** [GitHub Releases](https://github.com/neondeex/atlas-filemanager/releases/latest)
-- **Signed repositories & GPG:** [neondeex.github.io/atlas-filemanager](https://neondeex.github.io/atlas-filemanager/)
-- **Nix:** `flake.nix` is included at the repository root.
-
-> **Platforms:** Windows 10/11 and Linux are available now; macOS is planned.
->
-> **Free & open source:** Atlas is free to use with no account required. An optional one-time **Founding License** raises limits (panes, profiles, cloud connections, daily conversions, batch rename) and funds independent development — see [atlasnative.com/#pricing](https://atlasnative.com/#pricing).
-
-<br>
-
-## Keyboard Shortcuts
-
-Every shortcut can be searched and remapped in Settings (<kbd>Ctrl+,</kbd>).
-
-| Shortcut | Action |
+| Keys | Action |
 |---|---|
-| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> | Command palette |
-| <kbd>Ctrl</kbd>+<kbd>K</kbd> | Go to folder (fuzzy jump) |
-| <kbd>Ctrl</kbd>+<kbd>L</kbd> | Focus and select address bar |
-| <kbd>Ctrl</kbd>+<kbd>T</kbd> / <kbd>Ctrl</kbd>+<kbd>W</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> | New / close / reopen tab |
-| <kbd>Ctrl</kbd>+<kbd>Tab</kbd>, <kbd>Ctrl</kbd>+<kbd>1</kbd>–<kbd>9</kbd> | Switch tabs |
-| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> | Split horizontally / vertically |
-| <kbd>F6</kbd>, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> | Move focus between panes |
-| <kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>Alt</kbd>+<kbd>→</kbd> / <kbd>Alt</kbd>+<kbd>↑</kbd> | Back / forward / parent folder |
-| <kbd>Ctrl</kbd>+<kbd>F</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> | Filter folder / search subfolders |
-| <kbd>Space</kbd>, <kbd>Ctrl</kbd>+<kbd>I</kbd> | Quick Look preview / inspector |
-| <kbd>F2</kbd> | Rename / batch rename |
-| <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | Undo / redo file operations |
-| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd> | Local format converter |
-| <kbd>Ctrl</kbd>+<kbd>,</kbd> | Settings |
+| **Alt+←** / **Alt+→** / **Alt+↑**, **Backspace** | Back / forward / parent folder |
+| **Alt+D**, **Ctrl+L**, **F4** | Type a path |
+| **Ctrl+F**, **F3** | Search; **Enter** searches subfolders, **Esc** clears |
+| **F5** | Refresh, including the folder tree and sizes |
+| **Ctrl+T** / **Ctrl+W** | New tab / close tab |
+| **Ctrl+Tab**, **Ctrl+1…9** | Next tab / go to tab (9 = last) |
+| **Ctrl+Shift+S** / **Ctrl+Shift+W** | Open another pane / close this pane |
+| **F6**, **Shift+F6** | Next / previous pane |
+| **Ctrl+Shift+1…8** | Switch view |
+| **Alt+P** | Preview pane |
+| **Ctrl+A** | Select all |
+| **Ctrl+X** / **Ctrl+C** / **Ctrl+V** | Cut / copy / paste |
+| **Del** / **Shift+Del** | Delete to the Recycle Bin / permanently |
+| **F2** | Rename (list and tree) |
+| **Ctrl+Shift+N** | New folder |
+| **Ctrl+Z** | Undo the last operation |
+| **Alt+Enter** | Properties |
+| **Ctrl+,** | Options |
+| **F1** | About |
 
-<br>
+---
 
-## Build from Source
+## What was left out, on purpose
 
-**Requirements:** [Rust](https://rustup.rs/) (toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml), selected automatically by `cargo`).
+A file manager should manage files. These Atlas features were removed instead of ported:
 
-- **Windows 10/11:** Visual Studio Build Tools (MSVC + Windows SDK).
-- **Linux:** `clang`, `pkg-config`, Vulkan, X11/Wayland, OpenSSL, ALSA, Fontconfig, bzip2, lzma and `ffmpeg` dev packages (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+| Atlas feature | Why it's gone |
+|---|---|
+| GPU renderer, glass themes, animations | They are the cause of the slowness, see above |
+| Linux and macOS builds | Hyas is built on Win32 from the ground up |
+| Archive browsing and extraction | WinRAR and 7-Zip do this better |
+| Tags and their SQLite database | Rarely used, and the database cost memory and startup time |
+| Media and document converter | Not a file manager's job |
+| Cloud, SFTP, FTP and WebDAV mounts | Windows and the providers' own clients already mount these |
+| Private vault (WinFsp driver) | BitLocker and VeraCrypt do this properly |
+| Disk-space treemap and cleanup | A separate tool's job; folder sizes stay |
+| Extensions, licensing, onboarding | Not needed in a free, focused tool |
 
-```bash
-git clone https://github.com/neondeex/atlas-filemanager.git
-cd atlas-filemanager
+---
 
-cargo run --release          # build and launch Atlas
-cargo check --workspace      # type-check the workspace
-cargo test --workspace       # run all tests
+## Build
+
+Requirements: Windows 10 or 11 (x64), [Rust](https://rustup.rs/) (the toolchain in [`rust-toolchain.toml`](rust-toolchain.toml) is selected automatically), and the Visual Studio Build Tools with the Windows SDK.
+
+```powershell
+cargo build --release          # target\release\hyas.exe
+cargo test --release           # unit and integration tests
+cargo clippy --all-targets --release -- -D warnings
 ```
 
-The first build compiles GPUI and takes a few minutes. Useful aliases live in [`.cargo/config.toml`](.cargo/config.toml). For opt-in Free edition limits, see [Build editions](docs/build-editions.md).
+Linking uses `rust-lld` ([`.cargo/config.toml`](.cargo/config.toml)). The icon is drawn by [`res/make_icon.py`](res/make_icon.py) (needs Pillow); run it after changing the design to rewrite `res/hyas.ico`.
 
-<br>
+### Settings and diagnostics
 
-## Project Layout
+- Settings and the saved session live in `%APPDATA%\hyas\settings.json`. Settings from an earlier Atlas build (`%APPDATA%\atlas`) are copied over once.
+- `HYAS_CONFIG_DIR=<folder>` uses another settings folder. Tests and benchmarks use this so your real settings stay untouched.
+- `HYAS_LOG=1` prints timings and events to stderr. **Options → Diagnostics** writes them to `hyas.log` in the settings folder.
+- `HYAS_THEME=dark|light` overrides the theme.
 
-| Path | Responsibility |
+### Source layout
+
+| Path | What it holds |
 |---|---|
-| `crates/atlas-model` | Shared data types, settings and application state |
-| `crates/atlas-core` | File system, search, preview, local conversion, archives, cloud & network |
-| `crates/atlas-ui` | GPUI desktop UI: views, overlays, drag & drop, themes and localization |
-| `crates/atlas-win-space` | Windows disk-space analyzer and cleanup engine |
-| `crates/atlas-search-service` | Background indexed search service |
-| `extensions/` | First-party declarative and sidecar extensions (icons, thumbnails, Pandoc, Opus, cloud) |
-| `vendor/` | Patched forks of GPUI and `gpui-component` (Apache-2.0) |
-| `docs/` | Architecture guides, build editions and extension SDK docs |
+| `src/main.rs` | Window, message loop, panes, commands, folder-size and recount plumbing |
+| `src/pane.rs`, `grid.rs`, `tabs.rs`, `crumbs.rs`, `toolbar.rs` | The file list and its views, tab strip, breadcrumb bar and toolbar |
+| `src/sidebar.rs`, `bin.rs` | Quick access, drives, network, WSL, folder tree; Recycle Bin strip |
+| `src/preview.rs`, `thumbs.rs`, `shell.rs` | Preview handlers, shell thumbnails, icons, type names and formats |
+| `src/shellops.rs`, `undo.rs`, `dropin.rs` | File operations, the undo history, drag and drop |
+| `src/sizes.rs` | Drive scans (MFT or parallel walk) and the folder-size tree |
+| `src/options.rs`, `settings.rs`, `session.rs`, `tr.rs`, `text.rs`, `theme.rs` | Options dialog, settings, session, translations, dark mode |
+| `src/backend`, `src/model`, `src/winspace` | The file-system core inherited from Atlas: listing, search, directory watching, Recycle Bin |
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for crate dependency rules and [docs/extensions.md](docs/extensions.md) to write an extension.
+---
 
-<br>
+## License and credits
 
-## Contributing
+Hyas is licensed under the **[GNU AGPL v3.0 or later](LICENSE)**, like Atlas. Third-party crates keep their own licenses; see [NOTICE](NOTICE).
 
-Bug reports, translations and pull requests are welcome.
-
-- Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md) before opening a PR.
-- Open an [issue](https://github.com/neondeex/atlas-filemanager/issues) to report bugs or propose changes.
-- Join [Discord](https://discord.gg/aeAvQ27bgG) for discussion and roadmap feedback.
-- For security disclosures, see [SECURITY.md](SECURITY.md).
-
-## License
-
-Atlas is licensed under the **[GNU AGPL v3.0 or later](LICENSE)**. Third-party components retain their own licenses; see [NOTICE](NOTICE) and [`legal/THIRD-PARTY-NOTICES.txt`](legal/THIRD-PARTY-NOTICES.txt).
-
-The Atlas name and logo are not covered by the AGPL license.
+Hyas is a fork of **[Atlas by neondeex](https://github.com/neondeex/atlas-filemanager)**, and its file-system core is Atlas's work. The Atlas name and logo are not covered by the AGPL, and Hyas uses neither.

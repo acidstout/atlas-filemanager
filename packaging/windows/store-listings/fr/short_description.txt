@@ -1,1 +1,0 @@
-Gestionnaire de fichiers Windows : onglets, volets, recherche, aperçus et archives ZIP.

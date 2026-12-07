@@ -1,1 +1,0 @@
-Menedżer plików dla Windows: karty, panele, wyszukiwanie w podfolderach, podgląd i ZIP.

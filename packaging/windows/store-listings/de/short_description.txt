@@ -1,1 +1,0 @@
-Dateimanager für Windows mit Tabs, geteilten Ansichten, Unterordnersuche, Vorschau und ZIP.

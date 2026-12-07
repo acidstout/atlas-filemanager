@@ -1,8 +1,0 @@
-Atlas File Manager helps you browse, organize and manage files on Windows. Keep folders open in tabs, compare locations in split panes and choose a details, grid or column view.
-
-• Tabs and split panes
-• Details, grid and column views
-• File search and folder filtering
-• Previews for supported file formats
-• Disk usage visualization and cleanup review
-• Batch renaming with patterns and numbering

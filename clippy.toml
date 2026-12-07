@@ -1,7 +1,7 @@
-# Clippy configuration for Atlas.
+# Clippy configuration for Hyas.
 #
 # Synchronous filesystem calls are banned in app code because blocking I/O on
-# the GPUI foreground thread stalls rendering. Use `tokio::fs` or
+# the UI thread stalls painting. Use `tokio::fs` or
 # `spawn_blocking` instead.
 #
 # Legitimate exceptions (e.g. one-shot CLI tools, build scripts) should carry

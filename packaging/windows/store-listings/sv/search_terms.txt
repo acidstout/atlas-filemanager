@@ -1,7 +1,0 @@
-filhanterare
-filutforskaren
-utforskaren
-diskrensning
-dubbla fönster
-filsökning
-file manager

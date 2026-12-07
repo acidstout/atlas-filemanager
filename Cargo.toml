@@ -1,213 +1,99 @@
 [package]
-name = "atlas"
+name = "hyas"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/neondeex/atlas-filemanager"
-homepage = "https://atlasnative.com"
-build = "scripts/winfsp-build.rs"
-default-run = "atlas"
+description = "Hyas: native Win32 file manager"
 
-[[example]]
-name = "preview_review"
-required-features = ["perf-log"]
-
-[[example]]
-name = "zip_docx_diagnostic"
-required-features = ["ui-lab"]
-
-[[example]]
-name = "miller_conversion_diagnostic"
-required-features = ["ui-lab", "perf-log"]
-
-[[example]]
-name = "preview_compat_diagnostic"
-required-features = ["ui-lab", "rar"]
-
-[workspace]
-members = [
-    ".",
-    "crates/atlas-model",
-    "crates/atlas-core",
-    "crates/atlas-win-space",
-    "crates/atlas-ui",
-    "crates/atlas-publisher",
-    "crates/atlas-cloud-extension",
-    "crates/atlas-icon-extension",
-    "crates/atlas-search-service",
-]
-exclude = ["vendor/gpui-component-fork", "vendor/gpui-ce", "vendor/gpui-ce/crates/*", "vendor/gpui-ce/tooling/perf"]
-resolver = "2"
-
-[workspace.dependencies]
-atlas-model = { path = "crates/atlas-model" }
-atlas-core = { path = "crates/atlas-core" }
-atlas-ui = { path = "crates/atlas-ui" }
+[dependencies]
 anyhow = "1"
+compact_str = { version = "0.9", features = ["serde"] }
+dirs = "6"
 flume = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "macros", "time", "process"] }
-tracing = "0.1.44"
-rust-i18n = "3"
-dirs = "6"
-zip = "2"
+unicode-casefold = "0.2"
+windows-core = "0.61"
+# COM parts (shell menus, IFileOperation, drag & drop, property store).
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Variant",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The NTFS / MFT code (src/winspace) still uses the 0.52 API.
+windows-sys-52 = { package = "windows-sys", version = "0.52", features = [
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
-[workspace.lints.rust]
-unsafe_code = "deny"
+[dev-dependencies]
+tempfile = "3"
 
-[workspace.lints.clippy]
-all = { level = "deny", priority = -1 }
-pedantic = { level = "deny", priority = -1 }
-nursery = { level = "deny", priority = -1 }
-unwrap_used = "warn"
-expect_used = "warn"
-module_name_repetitions = "allow"
-must_use_candidate = "allow"
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
-cast_precision_loss = "allow"
-cast_possible_truncation = "allow"
-cast_sign_loss = "allow"
-cast_possible_wrap = "allow"
-option_if_let_else = "allow"
-needless_pass_by_ref_mut = "allow"
-needless_pass_by_value = "allow"
-trivially_copy_pass_by_ref = "allow"
-too_many_lines = "allow"
-similar_names = "allow"
-struct_excessive_bools = "allow"
-# Library crates expose internal modules as "public API", surfacing doc/field
-# pedantic lints that the binary suppresses. These are internal atlas-* crates,
-# not a published API, so the noise isn't worth churn.
-too_long_first_doc_paragraph = "allow"
-pub_underscore_fields = "allow"
-implicit_hasher = "allow"
-new_without_default = "allow"
-
-# Bundle metadata for `cargo bundle` (cargo install cargo-bundle).
-# Produces a macOS .app / Linux .deb with the icon and identifier below.
-# The folder "Open With" association is injected per-OS from the packaging/ manifests.
-[package.metadata.bundle]
-name = "Atlas"
-identifier = "com.atlas.Atlas"
-short_description = "Native, GPU-accelerated file manager for Windows"
-category = "Utility"
-icon = ["packaging/icons/atlas.ico", "packaging/icons/atlas.png"]
-
-# `kamadak-exif` exposes its crate as `exif` (used in fs/preview.rs); cargo-machete
-# matches by package name and reports a false positive — ignore it.
-[package.metadata.cargo-machete]
-ignored = ["kamadak-exif"]
-
-[features]
-# Opt-in Free alpha limits; ordinary builds retain the full feature set.
-free = ["atlas-ui/free"]
-conversion-lab = ["atlas-ui/conversion-lab"]
-ui-lab = ["atlas-ui/ui-lab"]
-windows-cleanup = ["atlas-ui/windows-cleanup"]
-default = ["provider-host", "rar", "sevenz", "windows-cleanup"]
-dhat-heap = ["dhat"]
-# Host support for optional virtual-file-provider extensions. The rclone backend
-# is built only by `atlas-cloud-extension`.
-provider-host = ["atlas-ui/provider-host"]
-# RAR archive navigation via bundled UnRAR.exe CLI.
-rar = ["atlas-ui/rar"]
-sevenz = ["atlas-ui/sevenz"]
-perf-log = ["atlas-ui/perf-log"]
-tracy = ["atlas-ui/tracy"]
-
-[dependencies]
-dhat = { version = "0.3", optional = true }
-# The whole gpui application layer (App entity, views, overlays, input,
-# platform glue) lives in `atlas-ui`. This binary is a thin launcher over
-# `atlas_ui::run`. Backends/state live in atlas-core/atlas-model (transitive).
-atlas-ui = { workspace = true }
-
-tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "macros", "time", "process"] }
-tracing = "0.1.44"
-tracing-subscriber = "0.3.23"
-
-[target.'cfg(windows)'.dependencies]
-atlas-win-space = { path = "crates/atlas-win-space" }
-
-# The lint policy lives in [workspace.lints]; this package inherits it.
-[lints]
-workspace = true
+[build-dependencies]
+embed-resource = "3.0"
 
 [profile.dev]
-opt-level = 0
-# Shared by cargo run, devfast, and devfull. Keeping one local profile avoids
-# duplicating the application and dependency graph under target/dev-fast.
-codegen-units = 64
-incremental = true
 debug = "line-tables-only"
 
-# Keep dependencies lightly optimized so GPUI remains usable without paying the
-# compile-time and disk cost of a second development profile.
 [profile.dev.package."*"]
-opt-level = 1
-codegen-units = 256
-
-# Native NTFS decoding is CPU-intensive even in interactive development builds.
-[profile.dev.package.atlas-win-space]
-opt-level = 2
-
-[profile.dev.package.atlas-core]
 opt-level = 1
 
 [profile.release]
-# Size-optimize UI/GPUI crates (~35-45% smaller .text, faster cold disk/Defender
-# scan, better L1i locality); keep CPU-hot codecs and NTFS/MFT engines at O3 below.
-opt-level = "s"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
-# Function + line tables go to a separate atlas.pdb that is archived per
-# version by scripts/build-release.ps1 and never packaged; user crash stacks
-# are symbolized offline with scripts/symbolize-crash.py. The exe only keeps
-# the PDB file name (/PDBALTPATH in scripts/winfsp-build.rs).
-debug = "line-tables-only"
-strip = "none"
-# Unwind (not abort): a panic on a worker thread becomes a recoverable task
-# error instead of killing the process. Panics that escape the UI thread still
-# terminate, through the crash reporter.
-panic = "unwind"
-
-[profile.release.package.atlas-win-space]
-opt-level = 3
-
-[profile.release.package.atlas-core]
-opt-level = 3
-
-[profile.release.package.image]
-opt-level = 3
-
-[profile.release.package.resvg]
-opt-level = 3
-
-# Iterative performance build: keeps release optimization and panic semantics,
-# but trades final-binary optimization for much faster atlas-ui recompiles.
-# It lives in target/release-perf, so it never contaminates the definitive
-# target/release artifact.
-[profile.release-perf]
-inherits = "release"
-lto = false
-codegen-units = 16
-incremental = true
-
-# Vendored gpui-component fork with Atlas tab styling patches. Keep every
-# gpui-component crate on the same source to avoid duplicate GPUI app types.
-[patch."https://github.com/longbridge/gpui-component"]
-gpui-component = { path = "vendor/gpui-component-fork/crates/ui" }
-gpui-component-assets = { path = "vendor/gpui-component-fork/crates/assets" }
-gpui-component-macros = { path = "vendor/gpui-component-fork/crates/macros" }
-
-# Optional local taffy perf patch. The normal build uses crates.io taffy.
-# To re-enable the counters temporarily, restore the checkout and add:
-# [patch.crates-io]
-
-[patch."https://github.com/gpui-ce/gpui-ce"]
-gpui-ce = { path = "vendor/gpui-ce/crates/gpui" }
-gpui_ce_platform = { path = "vendor/gpui-ce/crates/gpui_platform" }
-gpui_ce_macros = { path = "vendor/gpui-ce/crates/gpui_macros" }
-gpui_ce_web = { path = "vendor/gpui-ce/crates/gpui_web" }
+strip = true
+panic = "abort"

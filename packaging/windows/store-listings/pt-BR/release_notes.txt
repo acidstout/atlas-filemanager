@@ -1,8 +1,0 @@
-O Atlas File Manager ajuda a explorar e organizar arquivos no Windows. Abra pastas em abas, compare locais em painéis divididos e escolha a visualização de detalhes, grade ou colunas.
-
-• Abas e painéis divididos
-• Visualizações de detalhes, grade e colunas
-• Pesquisa de arquivos e filtros por pasta
-• Prévia de formatos compatíveis
-• Mapa de uso do disco e revisão de limpeza
-• Renomeação em lote com padrões e numeração
