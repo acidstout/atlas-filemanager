@@ -1,3 +1,4 @@
+use atlas_model::clamp::ClampLenient;
 use atlas_model::layout_tree::{Container, Tile, TileId};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -27,12 +28,13 @@ pub mod ops;
 pub mod pane_ops;
 pub mod profiles;
 mod startup;
+pub(crate) use startup::PreloadedStartup;
 pub mod theme;
 pub(crate) mod vault;
 
 pub struct App {
     pub(crate) vault: Option<vault::Dialog>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) vault_mount: Option<atlas_core::vault::mount::Mounted>,
     pub(crate) converter: Option<crate::ui::converter::Session>,
     pub(crate) cleanup_panel: Option<Entity<crate::ui::cleanup::CleanupPanel>>,
@@ -42,8 +44,16 @@ pub struct App {
     pub(crate) startup_started: Instant,
     pub(crate) startup_first_render_logged: bool,
     pub(crate) close_after_tab_transfer: bool,
+    /// gpui runs on Wayland (see `clipboard_through_gpui`).
+    #[cfg(target_os = "linux")]
+    pub(crate) is_wayland: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) os_clipboard_ops: Vec<ops::OsClipboardOp>,
+    /// The previous crash's report was uploaded (or is uploading) this session.
+    pub(crate) crash_report_sent: bool,
     #[cfg(windows)]
-    pub(crate) pending_tab_restore: Option<(TileId, crate::dnd::windows::ole_clipboard::TabTransfer)>,
+    pub(crate) pending_tab_restore:
+        Option<(TileId, crate::dnd::windows::ole_clipboard::TabTransfer)>,
     pub(crate) tx: flume::Sender<BgResult>,
     pub(crate) rx: flume::Receiver<BgResult>,
     pub(crate) rt: tokio::runtime::Handle,
@@ -113,7 +123,11 @@ pub struct App {
     /// field lists expanded folders still waiting for their children.
     pub(crate) tree_rows_cache: HashMap<
         TileId,
-        (u64, std::sync::Arc<[(atlas_model::file_entry::FileEntry, usize, bool, bool)]>, Vec<PathBuf>),
+        (
+            u64,
+            std::sync::Arc<[(atlas_model::file_entry::FileEntry, usize, bool, bool)]>,
+            Vec<PathBuf>,
+        ),
     >,
     // Selectable code/text preview editors per tab. Keyed by path/content so the
     // inspector can preserve selection while rendering read-only preview text.
@@ -147,7 +161,10 @@ pub struct App {
     pub(crate) shell_icon_inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) shell_icon_lru: std::collections::VecDeque<std::path::PathBuf>,
     /// Windows Shell file-type / folder icons (multi-resolution). `None` = requested.
-    pub(crate) shell_icons: std::collections::HashMap<std::path::PathBuf, Option<std::sync::Arc<crate::icon_theme::MultiResIcon>>>,
+    pub(crate) shell_icons: std::collections::HashMap<
+        std::path::PathBuf,
+        Option<std::sync::Arc<crate::icon_theme::MultiResIcon>>,
+    >,
     // Paths with an in-flight *extension* thumbnailer process. Caps how many
     // external processes (ffmpeg/magick) run at once so a big folder can't spawn
     // hundreds. Native image decodes are CPU-only and not throttled here.
@@ -169,6 +186,8 @@ pub struct App {
     pub(crate) icon_cache: HashMap<String, crate::icon_theme::IconState>,
     /// Default Icons8 Liquid Glass GPU textures for files and folders.
     pub(crate) liquid_glass: liquid_glass::LiquidGlassCache,
+    /// The active theme is light; picks icon variants that read on light surfaces.
+    pub(crate) light_surfaces: bool,
     /// Dedicated channel for icon rasterisation results. Uses `Arc<RenderImage>` directly
     /// so GPUI types never enter atlas-model's `BgResult` enum.
     pub(crate) icon_tx: flume::Sender<(
@@ -191,6 +210,10 @@ pub struct App {
     pub(crate) pane_tabs_cache: HashMap<TileId, Entity<crate::ui::dock::render::PaneTabsView>>,
     pub(crate) pane_tabs_fp: HashMap<TileId, u64>,
     pub(crate) pane_tabs_bounds: HashMap<TileId, gpui::Bounds<gpui::Pixels>>,
+    /// The dock painted a retained FLIP frame last frame (split/close motion).
+    pub(crate) dock_flip_last_frame: bool,
+    /// Panes still reflowing to their settled geometry, a few per frame.
+    pub(crate) dock_settling: bool,
     pub(crate) sidebar_panel: Option<Entity<crate::ui::sidebar::SidebarPanel>>,
     /// Inspector body hosted in its own retained entity. Preview decoding and
     /// pane animations update App frequently, but the inspector only observes
@@ -262,7 +285,8 @@ pub struct App {
     pub(crate) grid_hit: HashMap<TileId, GridHitModel>,
     pub(crate) grid_hover: Option<(TileId, usize)>,
     /// Cross-pane cold cache; hot reuse remains in each Grid surface's local ring.
-    pub(crate) file_surface_shapes: crate::ui::views::grid_surface_element_deprecated::FileSurfaceShapeCache,
+    pub(crate) file_surface_shapes:
+        crate::ui::views::grid_surface_element_deprecated::FileSurfaceShapeCache,
     pub(crate) list_hit: HashMap<TileId, GridHitModel>,
     pub(crate) list_hover: Option<(TileId, usize)>,
     pub(crate) grid_flip_states: std::rc::Rc<
@@ -270,14 +294,18 @@ pub struct App {
     >,
     pub(crate) details_hover: Option<(TileId, usize)>,
     pub(crate) miller_column_bounds: HashMap<(TileId, usize), gpui::Bounds<gpui::Pixels>>,
+    /// User-chosen Miller column widths per (pane, column index), in zoom-independent px.
+    pub(crate) miller_col_widths: HashMap<(TileId, usize), f32>,
     pub(crate) dropzone_selection: atlas_model::tab::SelectionState<PathBuf>,
     pub(crate) dropzone_rects: Vec<(PathBuf, gpui::Bounds<gpui::Pixels>)>,
     pub(crate) dropzone_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     pub(crate) dropzone_drag_paths: HashSet<PathBuf>,
     pub(crate) dropzone_pending_tags: HashMap<PathBuf, atlas_model::tag_cache::TagId>,
     pub(crate) pending_transfers: std::collections::VecDeque<atlas_model::ops::TransferRequest>,
-    pub(crate) operation_feedback: std::cell::RefCell<crate::ui::operation_feedback::OperationFeedback>,
-    pub(crate) hidden_operation_notices: HashMap<TileId, crate::ui::operation_feedback::HiddenResultNotice>,
+    pub(crate) operation_feedback:
+        std::cell::RefCell<crate::ui::operation_feedback::OperationFeedback>,
+    pub(crate) hidden_operation_notices:
+        HashMap<TileId, crate::ui::operation_feedback::HiddenResultNotice>,
     pub(crate) toast_stack: crate::ui::overlays::toasts::ToastStack,
     pub(crate) recycle_bin_full: Option<bool>,
     pub(crate) recycle_bin_status_inflight: bool,
@@ -312,7 +340,13 @@ pub struct App {
     pub(crate) settings_input: Option<Entity<InputState>>,
     pub(crate) theme_editor: Option<crate::ui::theme_editor::ThemeEditor>,
     pub(crate) theme_fork_error: Option<String>,
-    pub(crate) settings_section: usize,
+    /// Accent override picker on the theme page; built when the page opens.
+    pub(crate) accent_picker: Option<(
+        Entity<gpui_component::color_picker::ColorPickerState>,
+        gpui::Subscription,
+    )>,
+    /// Transient state of the settings palette (selection, category, picker).
+    pub(crate) settings_ui: crate::ui::settings_palette::SettingsUi,
     /// System font families are relatively expensive to enumerate, so cache
     /// them after settings first opens.
     pub(crate) settings_font_families: Option<std::sync::Arc<Vec<gpui::SharedString>>>,
@@ -341,11 +375,21 @@ pub struct App {
     /// is applied on first paint.
     pub(crate) theme_dirty: bool,
     pub(crate) theme_preview_before: Option<String>,
+    /// A Settings theme dropdown is hover-previewing; reverted when it closes.
+    pub(crate) settings_theme_previewing: bool,
+    /// Settings hover preview of the default view, applied to the focused pane.
+    pub(crate) view_preview_before:
+        Option<(atlas_model::pane::TabId, atlas_model::settings::ViewMode)>,
+    /// Settings hover preview of the icon style (committed value).
+    pub(crate) icon_style_preview_before: Option<atlas_model::settings::IconStyle>,
     /// When set, the next render applies `settings.sidebar_width` to the left dock
     /// (per-profile sidebar width). Starts `true` so the restored width is applied
     /// once the dock exists; set again by `switch_profile`.
     pub(crate) sidebar_width_dirty: bool,
     pub(crate) sidebar_render_width: Option<f32>,
+    /// Layout the sidebar shows right now. Flips halfway through the width
+    /// spring so content never snaps to icons before the panel has narrowed.
+    pub(crate) sidebar_visual_collapsed: bool,
     pub(crate) sidebar_width_animating: bool,
 
     // ── Windows OLE drag-and-drop ──────────────────────────────────────────
@@ -360,7 +404,7 @@ pub struct App {
     #[cfg(windows)]
     pub(crate) dnd: Option<crate::dnd::windows::DndState>,
 
-    // ── Shell context menu (Atlas–style right-click) ──────────────────
+    // ── Shell context menu (File Pilot–style right-click) ──────────────────
     // STA worker that enumerates and invokes the native Windows shell menu
     // (Open with, Send to, 7-Zip, Properties, …). `None` if the worker failed.
     #[cfg(windows)]
@@ -393,7 +437,8 @@ pub struct App {
     /// Details-view column widths, shared across all panes.
     pub(crate) col_widths: ColWidths,
     pub(crate) typed_selection: Option<(atlas_model::pane::TabId, String, Instant)>,
-    #[cfg(windows)]
+    /// Windows: Win+E opens Atlas. Linux: Atlas is the default file manager.
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) win_e_enabled: bool,
     /// User-facing order for Details metadata columns. Name stays fixed first.
     pub(crate) details_column_order: [DetailsColumn; 3],
@@ -413,7 +458,8 @@ pub struct App {
     /// Per-pane active size-category filters for the Details view.
     /// Empty set = no filter.
     pub(crate) size_filters: HashMap<TileId, HashSet<crate::ui::size_filter_menu::SizeFilter>>,
-    pub(crate) file_filter_projections: HashMap<TileId, crate::ui::file_filter::FileFilterProjection>,
+    pub(crate) file_filter_projections:
+        HashMap<TileId, crate::ui::file_filter::FileFilterProjection>,
     // ── Details type-filter overlay ───────────────────────────────────────
     /// State for the open type-filter overlay. `None` when closed.
     pub(crate) type_filter_menu: Option<crate::ui::type_filter_menu::TypeFilterMenuState>,
@@ -569,7 +615,10 @@ impl DockSplitAnimation {
                 *share *= scale;
             }
             from.insert(inserted_ix, start);
-            from_gap_factors.insert(inserted_ix.saturating_sub(1).min(from_gap_factors.len()), 0.0);
+            from_gap_factors.insert(
+                inserted_ix.saturating_sub(1).min(from_gap_factors.len()),
+                0.0,
+            );
         } else {
             from = to.clone();
             from_gap_factors = Self::gap_targets(&from);
@@ -632,9 +681,13 @@ impl DockSplitAnimation {
                 let adjacent = ix.min(gaps.len() - 1);
                 // A run of closing panes must collapse one distinct gap each.
                 // In particular, the last two slots share the same adjacent gap.
-                let gap_ix = (0..=adjacent).rev().chain(adjacent + 1..gaps.len())
+                let gap_ix = (0..=adjacent)
+                    .rev()
+                    .chain(adjacent + 1..gaps.len())
                     .find(|gap| gaps[*gap] != 0.0);
-                if let Some(gap_ix) = gap_ix { gaps[gap_ix] = 0.0; }
+                if let Some(gap_ix) = gap_ix {
+                    gaps[gap_ix] = 0.0;
+                }
             }
         }
         gaps
@@ -642,8 +695,11 @@ impl DockSplitAnimation {
 
     pub(crate) fn gap_factors(&self) -> Vec<f32> {
         let progress = self.progress();
-        self.from_gap_factors.iter().zip(Self::gap_targets(&self.to))
-            .map(|(from, to)| from + (to - from) * progress).collect()
+        self.from_gap_factors
+            .iter()
+            .zip(Self::gap_targets(&self.to))
+            .map(|(from, to)| from + (to - from) * progress)
+            .collect()
     }
 
     /// Visual progress for paint-only FLIP. Layout uses `to` immediately; only
@@ -653,8 +709,7 @@ impl DockSplitAnimation {
         if duration.is_zero() {
             return 1.0;
         }
-        let t =
-            (self.started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+        let t = (self.started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
         if self.closing {
             Self::closing_progress(t)
         } else {
@@ -672,23 +727,31 @@ impl DockSplitAnimation {
 
     pub(crate) fn retarget_close_deadline(&mut self, previous: &Self) {
         if self.closing && previous.closing && !previous.done() {
-            self.close_duration = Some(previous.duration()
-                .saturating_sub(previous.started.elapsed())
-                .max(Duration::from_millis(32)));
+            self.close_duration = Some(
+                previous
+                    .duration()
+                    .saturating_sub(previous.started.elapsed())
+                    .max(Duration::from_millis(32)),
+            );
         }
     }
 
     /// Rebase a live transition when an already covered pane is removed. The
     /// remaining geometry and dividers start at their current painted extents.
     pub(crate) fn remove_child(&mut self, ix: usize) {
-        if ix >= self.to.len() { return; }
+        if ix >= self.to.len() {
+            return;
+        }
         let remaining = self.duration().saturating_sub(self.started.elapsed());
         let mut shares = self.shares();
         let mut gaps = self.gap_factors();
         if !gaps.is_empty() {
             let adjacent = ix.min(gaps.len() - 1);
-            let gap = (0..=adjacent).rev().chain(adjacent + 1..gaps.len())
-                .find(|gap| gaps[*gap] <= f32::EPSILON).unwrap_or(adjacent);
+            let gap = (0..=adjacent)
+                .rev()
+                .chain(adjacent + 1..gaps.len())
+                .find(|gap| gaps[*gap] <= f32::EPSILON)
+                .unwrap_or(adjacent);
             gaps.remove(gap);
         }
         shares.remove(ix);
@@ -699,7 +762,9 @@ impl DockSplitAnimation {
         self.from_gap_factors = gaps;
         self.closing_ix = self.to.iter().position(|share| *share == 0.0);
         self.started = Instant::now();
-        if self.closing { self.close_duration = Some(remaining); }
+        if self.closing {
+            self.close_duration = Some(remaining);
+        }
     }
 
     /// Progress used by both the closing split geometry and its visual treatment.
@@ -734,7 +799,7 @@ pub(crate) fn normalize_split_shares(shares: &mut [f32]) {
     let max = shares.len() as f32;
     let scale = max / sum;
     for share in shares {
-        *share = (*share * scale).clamp(0.01, max);
+        *share = (*share * scale).clamp_lenient(0.01, max);
     }
 }
 
@@ -883,7 +948,10 @@ mod tests {
     fn middle_split_adds_exactly_one_zero_width_divider() {
         let opening = DockSplitAnimation::opening(vec![1.0, 1.0], vec![1.0, 1.0, 1.0], 1);
         assert_eq!(opening.from_gap_factors, vec![0.0, 1.0]);
-        assert_eq!(DockSplitAnimation::gap_targets(&[0.0, 0.0, 1.0, 1.0]), vec![0.0, 0.0, 1.0]);
+        assert_eq!(
+            DockSplitAnimation::gap_targets(&[0.0, 0.0, 1.0, 1.0]),
+            vec![0.0, 0.0, 1.0]
+        );
     }
 
     #[test]
@@ -968,13 +1036,27 @@ mod tests {
         let model = GridHitModel {
             presented: vec![(0, a), (1, b)],
             bounds: Bounds::new(point(px(10.0), px(20.0)), size(px(300.0), px(200.0))),
-            pad_x: 0.0, pad_y: 0.0, scroll_x: 0.0, scroll_y: 30.0, cell_w: 100.0, cell_h: 80.0,
-            cols: 2, major_rows: 0, pitch_y: 110.0, pitch_x: 110.0,
-            visible: std::sync::Arc::new(vec![4, 5]), start_idx: 0, end_idx: 2, total_count: 2,
+            pad_x: 0.0,
+            pad_y: 0.0,
+            scroll_x: 0.0,
+            scroll_y: 30.0,
+            cell_w: 100.0,
+            cell_h: 80.0,
+            cols: 2,
+            major_rows: 0,
+            pitch_y: 110.0,
+            pitch_x: 110.0,
+            visible: std::sync::Arc::new(vec![4, 5]),
+            start_idx: 0,
+            end_idx: 2,
+            total_count: 2,
             bands: Default::default(),
         };
         assert_eq!(model.hit_entry(point(px(150.0), px(50.0))), Some(5));
-        assert_eq!(model.hit_entry_at_content_offset(point(px(140.0), px(60.0))), Some(5));
+        assert_eq!(
+            model.hit_entry_at_content_offset(point(px(140.0), px(60.0))),
+            Some(5)
+        );
         assert_eq!(model.hit_entry(point(px(210.0), px(50.0))), Some(4));
         assert_eq!(model.hit_entry(point(px(20.0), px(50.0))), None);
         assert_eq!(model.cell_bounds(0), a);
@@ -999,32 +1081,54 @@ pub(crate) struct ColWidths {
 
 impl ColWidths {
     pub(crate) fn projected(self, available: f32) -> Self {
-        let factor = self.reference_width
+        let factor = self
+            .reference_width
             .filter(|width| width.is_finite() && *width > 0.0)
             .map_or(1.0, |width| available.max(0.0) / width);
-        Self { name: self.name * factor, size: self.size * factor,
-            modified: self.modified * factor, type_w: self.type_w * factor,
-            reference_width: None }
+        Self {
+            name: self.name * factor,
+            size: self.size * factor,
+            modified: self.modified * factor,
+            type_w: self.type_w * factor,
+            reference_width: None,
+        }
     }
 
     pub(crate) fn resize(&mut self, column: &str, pixels: f32, available: f32) {
-        if !available.is_finite() || available <= 0.0 { return; }
-        let index = match column { "name" => 0, "size" => 1, "modified" => 2, "type" => 3, _ => return };
+        if !available.is_finite() || available <= 0.0 {
+            return;
+        }
+        let index = match column {
+            "name" => 0,
+            "size" => 1,
+            "modified" => 2,
+            "type" => 3,
+            _ => return,
+        };
         let projected = self.projected(available);
-        let mut values = [projected.name, projected.size, projected.modified, projected.type_w];
+        let mut values = [
+            projected.name,
+            projected.size,
+            projected.modified,
+            projected.type_w,
+        ];
         let total: f32 = values.iter().sum();
         if total > 0.0 {
-            for value in &mut values { *value *= available / total; }
+            for value in &mut values {
+                *value *= available / total;
+            }
         }
         let neighbor = if index < 3 { index + 1 } else { index - 1 };
         let combined = values[index] + values[neighbor];
         let minima: [f32; 4] = [120.0, 46.0, 92.0, 56.0];
         let minimum = minima[index].min(combined * 0.5);
         let maximum = (combined - minima[neighbor]).max(minimum);
-        values[index] = pixels.clamp(minimum, maximum);
+        values[index] = pixels.clamp_lenient(minimum, maximum);
         values[neighbor] = combined - values[index];
-        self.name = values[0]; self.size = values[1];
-        self.modified = values[2]; self.type_w = values[3];
+        self.name = values[0];
+        self.size = values[1];
+        self.modified = values[2];
+        self.type_w = values[3];
         self.reference_width = Some(available);
     }
 }
@@ -1249,6 +1353,9 @@ pub(crate) struct DetailsHitModel {
     pub(crate) total_count: usize,
     /// Content-space row positions while sorting; empty for the O(1) idle path.
     pub(crate) presented_rows: Vec<(usize, f32)>,
+    /// Right edge of the Name column. Like Explorer, a press on an unselected
+    /// row's name drags the file; a press on the other columns draws a marquee.
+    pub(crate) name_right: Option<gpui::Pixels>,
 }
 
 impl DetailsHitModel {
@@ -1261,7 +1368,10 @@ impl DetailsHitModel {
             return None;
         }
         if !self.presented_rows.is_empty() {
-            return self.presented_rows.iter().rev()
+            return self
+                .presented_rows
+                .iter()
+                .rev()
                 .find(|(_, top)| y >= *top && y < *top + self.row_h)
                 .map(|(row, _)| *row);
         }
@@ -1273,8 +1383,12 @@ impl DetailsHitModel {
     }
 
     pub(crate) fn hit_entry(&self, pos: gpui::Point<gpui::Pixels>) -> Option<usize> {
-        self.hit_visible_pos(pos)
-            .and_then(|visible_pos| self.visible.get(visible_pos).copied().filter(|cell| !atlas_model::grouping::is_virtual_cell(*cell)))
+        self.hit_visible_pos(pos).and_then(|visible_pos| {
+            self.visible
+                .get(visible_pos)
+                .copied()
+                .filter(|cell| !atlas_model::grouping::is_virtual_cell(*cell))
+        })
     }
 
     pub(crate) fn hit_entry_at_content_offset(
@@ -1286,18 +1400,34 @@ impl DetailsHitModel {
             return None;
         }
         if !self.presented_rows.is_empty() {
-            return self.presented_rows.iter().rev()
+            return self
+                .presented_rows
+                .iter()
+                .rev()
                 .find(|(_, top)| y >= *top && y < *top + self.row_h)
-                .and_then(|(row, _)| self.visible.get(*row).copied().filter(|cell| !atlas_model::grouping::is_virtual_cell(*cell)));
+                .and_then(|(row, _)| {
+                    self.visible
+                        .get(*row)
+                        .copied()
+                        .filter(|cell| !atlas_model::grouping::is_virtual_cell(*cell))
+                });
         }
         let visible_pos = (y / self.row_h).floor() as usize;
         (visible_pos < self.total_count)
             .then_some(visible_pos)
-            .and_then(|visible_pos| self.visible.get(visible_pos).copied().filter(|cell| !atlas_model::grouping::is_virtual_cell(*cell)))
+            .and_then(|visible_pos| {
+                self.visible
+                    .get(visible_pos)
+                    .copied()
+                    .filter(|cell| !atlas_model::grouping::is_virtual_cell(*cell))
+            })
     }
 
     pub(crate) fn row_bounds(&self, visible_pos: usize) -> gpui::Bounds<gpui::Pixels> {
-        let y = self.presented_rows.iter().find(|(row, _)| *row == visible_pos)
+        let y = self
+            .presented_rows
+            .iter()
+            .find(|(row, _)| *row == visible_pos)
             .map_or(visible_pos as f32 * self.row_h, |(_, y)| *y);
         gpui::Bounds {
             origin: gpui::point(
@@ -1581,7 +1711,10 @@ impl App {
             "dnd trigger_os_drag"
         );
         if !stale.is_empty() {
-            if let Some(q) = queue.as_ref().and_then(|q| q.lock().ok()) {
+            if let Some(q) = queue
+                .as_ref()
+                .and_then(|q| q.lock().or_else(atlas_model::sync::recover).ok())
+            {
                 let mut q = q;
                 for p in &stale {
                     q.push(crate::dnd::windows::DndEvent::Error(
@@ -1606,7 +1739,10 @@ impl App {
         let queue = self.dnd.as_ref().map(|d| d.action_queue.clone());
         let (paths, stale): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.exists());
         if !stale.is_empty() {
-            if let Some(q) = queue.as_ref().and_then(|q| q.lock().ok()) {
+            if let Some(q) = queue
+                .as_ref()
+                .and_then(|q| q.lock().or_else(atlas_model::sync::recover).ok())
+            {
                 let mut q = q;
                 for p in &stale {
                     q.push(crate::dnd::windows::DndEvent::Error(
@@ -1678,7 +1814,10 @@ impl App {
         }
         // Tree selection indexes visible tree rows, not the flat listing; mapping
         // it through `entries` would act on the wrong files once a folder is open.
-        let mode = self.tab_data_for(pane).map(|tab| tab.view_mode.clone()).unwrap_or_default();
+        let mode = self
+            .tab_data_for(pane)
+            .map(|tab| tab.view_mode.clone())
+            .unwrap_or_default();
         self.state
             .tab_states
             .get(&pane)
@@ -1737,14 +1876,23 @@ impl App {
         // every file view scrolls with the same feel. Cheap; runs per render.
         let (ease, boost) = scroll_smooth_params(self.state.settings.scroll_smoothness);
         handle.0.borrow().base_handle.set_smooth(ease, boost);
-        handle.0.borrow().base_handle.set_bottom_scroll_margin(self.state.settings.scroll_overscroll_fraction());
+        handle
+            .0
+            .borrow()
+            .base_handle
+            .set_bottom_scroll_margin(self.state.settings.scroll_overscroll_fraction());
     }
 
     /// Move the keyboard cursor within the focused tab's visible list. `target`
     /// maps `(current_pos, len)` to the new visible position. `extend` grows the
     /// selection from the anchor (Shift); `cursor_only` moves the cursor without
     /// changing `selected` (Ctrl+arrows); otherwise it becomes a single selection.
-    fn nav_apply(&mut self, target: impl Fn(usize, usize) -> usize, extend: bool, cursor_only: bool) {
+    fn nav_apply(
+        &mut self,
+        target: impl Fn(usize, usize) -> usize,
+        extend: bool,
+        cursor_only: bool,
+    ) {
         // Miller and Tree share the selection model in their own visible index space.
         if self.miller_nav_apply(&target, extend, cursor_only) {
             return;
@@ -1770,7 +1918,8 @@ impl App {
                 .unwrap_or(0);
             let np = target(cur, len).min(len - 1);
             let next_idx = visible[np];
-            ts.selection.navigate(next_idx, &visible, extend, cursor_only, column_rows);
+            ts.selection
+                .navigate(next_idx, &visible, extend, cursor_only, column_rows);
         };
     }
 
@@ -1779,7 +1928,11 @@ impl App {
         let tab = self.tab_data_for(tile)?;
         (tab.view_mode == atlas_model::settings::ViewMode::Grid
             && tab.group_by != atlas_model::tab::GroupBy::None)
-            .then(|| self.grid_hit.get(&tile).map_or(1, |model| model.cols.max(1)))
+            .then(|| {
+                self.grid_hit
+                    .get(&tile)
+                    .map_or(1, |model| model.cols.max(1))
+            })
     }
 
     /// Cells a horizontal arrow moves in a grouped List (one column).
@@ -1787,7 +1940,11 @@ impl App {
         let tab = self.tab_data_for(tile)?;
         (tab.view_mode == atlas_model::settings::ViewMode::List
             && tab.group_by != atlas_model::tab::GroupBy::None)
-            .then(|| self.list_hit.get(&tile).map_or(1, |model| model.major_rows.max(1)))
+            .then(|| {
+                self.list_hit
+                    .get(&tile)
+                    .map_or(1, |model| model.major_rows.max(1))
+            })
     }
 
     /// Move the cursor by `delta` cells of the grouped layout, hopping over headers
@@ -1805,10 +1962,13 @@ impl App {
             .and_then(|index| cells.iter().position(|cell| *cell == index));
         let target = match current {
             Some(current) => atlas_model::grouping::grouped_step(&cells, current, delta),
-            None => cells.iter().position(|cell| !atlas_model::grouping::is_virtual_cell(*cell)),
+            None => cells
+                .iter()
+                .position(|cell| !atlas_model::grouping::is_virtual_cell(*cell)),
         };
         if let Some(target) = target {
-            ts.selection.navigate(cells[target], &visible, extend, cursor_only, None);
+            ts.selection
+                .navigate(cells[target], &visible, extend, cursor_only, None);
         }
     }
 
@@ -1885,7 +2045,11 @@ impl App {
         } else if let Some((rows, _)) = self.list_column_step(tile) {
             // Explorer List: Right moves to the same row of the next column; when
             // that column is shorter, land on the last item.
-            self.nav_apply(move |c, len| list_column_right(c, len, rows), extend, cursor_only);
+            self.nav_apply(
+                move |c, len| list_column_right(c, len, rows),
+                extend,
+                cursor_only,
+            );
         } else if is_grid_or_list {
             self.nav_apply(|c, _| c + 1, extend, cursor_only);
         } else if !extend && !cursor_only {
@@ -1998,7 +2162,11 @@ impl App {
     }
 
     /// Open the shell or background context menu anchored to the focused pane.
-    pub(crate) fn open_context_menu_focused(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+    pub(crate) fn open_context_menu_focused(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
         let tile = self.state.focused_tile;
         let paths = self.selected_paths();
         let anchor = self
@@ -2018,7 +2186,9 @@ impl App {
     }
 
     pub(crate) fn select_first_visible(&mut self, tile: TileId) {
-        let is_miller = self.tab_data_for(tile).is_some_and(|tab| tab.view_mode == atlas_model::settings::ViewMode::Miller);
+        let is_miller = self
+            .tab_data_for(tile)
+            .is_some_and(|tab| tab.view_mode == atlas_model::settings::ViewMode::Miller);
         let visible = self.flat_visible_indices(tile);
         let Some(ts) = self.state.tab_states.get_mut(&tile) else {
             return;
@@ -2027,7 +2197,9 @@ impl App {
             let visible = ts.miller_visible_indices(ts.miller.focused);
             if let Some(column) = ts.miller.columns.get_mut(ts.miller.focused) {
                 column.selection.clear();
-                if let Some(index) = visible.first() { column.selection.select(*index, &visible, false, false); }
+                if let Some(index) = visible.first() {
+                    column.selection.select(*index, &visible, false, false);
+                }
             }
             ts.selection.scroll_to_selected = true;
             return;
@@ -2109,6 +2281,22 @@ impl App {
         atlas_core::util::config::save_cloud_remotes(&self.state.cloud.remotes);
     }
 
+    /// Periodic crash-safety checkpoint. Quit-time autosave alone loses the
+    /// whole session when the process dies. Skipped while panes animate closed
+    /// (they would persist as ghosts) and while a vault is open (quit closes it
+    /// before saving, so its paths never reach the session file).
+    pub fn autosave_checkpoint(&mut self) {
+        if !self.state.settings.autosave_session
+            || self.close_after_tab_transfer
+            || self.vault.is_some()
+            || !self.pane_closing.is_empty()
+            || !self.tab_closing.is_empty()
+        {
+            return;
+        }
+        self.save();
+    }
+
     /// Called when the window is about to close. Persists everything only if
     /// autosave is on; a disabled toggle means the user wants the last manual/
     /// theme-triggered save to stick instead of silently overwriting it on exit.
@@ -2117,7 +2305,9 @@ impl App {
         self.vault = None;
         // The receiving process owns the transferred session. The acknowledged
         // source must not overwrite it while its last window is being closed.
-        if self.close_after_tab_transfer { return; }
+        if self.close_after_tab_transfer {
+            return;
+        }
         if self.state.settings.autosave_session {
             // Flush any panes/tabs that are still in their close-animation so they
             // don't reappear as ghost panels on the next launch.
@@ -2190,7 +2380,11 @@ pub(crate) struct GridFlipState {
 /// Column-major Left: previous column, same row; no wrap past the first column.
 pub(crate) fn list_column_left(pos: usize, rows: usize) -> usize {
     let rows = rows.max(1);
-    if pos >= rows { pos - rows } else { pos }
+    if pos >= rows {
+        pos - rows
+    } else {
+        pos
+    }
 }
 
 /// Column-major Right: next column, same row; a shorter last column lands on the
@@ -2287,7 +2481,12 @@ impl GridHitModel {
             return None;
         }
         if !self.presented.is_empty() {
-            return self.presented.iter().rev().find(|(_, bounds)| bounds.contains(&pos)).map(|(i, _)| *i);
+            return self
+                .presented
+                .iter()
+                .rev()
+                .find(|(_, bounds)| bounds.contains(&pos))
+                .map(|(i, _)| *i);
         }
         self.pos_at_content(
             f32::from(pos.x) - f32::from(self.bounds.left()) + self.scroll_x,
@@ -2296,8 +2495,12 @@ impl GridHitModel {
     }
 
     pub(crate) fn hit_entry(&self, pos: gpui::Point<gpui::Pixels>) -> Option<usize> {
-        self.hit_visible_pos(pos)
-            .and_then(|visible_pos| self.visible.get(visible_pos).copied().filter(|cell| !atlas_model::grouping::is_virtual_cell(*cell)))
+        self.hit_visible_pos(pos).and_then(|visible_pos| {
+            self.visible
+                .get(visible_pos)
+                .copied()
+                .filter(|cell| !atlas_model::grouping::is_virtual_cell(*cell))
+        })
     }
 
     pub(crate) fn hit_entry_at_content_offset(
@@ -2311,11 +2514,18 @@ impl GridHitModel {
             ));
         }
         self.pos_at_content(f32::from(offset.x), f32::from(offset.y))
-            .and_then(|visible_pos| self.visible.get(visible_pos).copied().filter(|cell| !atlas_model::grouping::is_virtual_cell(*cell)))
+            .and_then(|visible_pos| {
+                self.visible
+                    .get(visible_pos)
+                    .copied()
+                    .filter(|cell| !atlas_model::grouping::is_virtual_cell(*cell))
+            })
     }
 
     pub(crate) fn cell_bounds(&self, visible_pos: usize) -> gpui::Bounds<gpui::Pixels> {
-        if let Some((_, bounds)) = self.presented.iter().find(|(i, _)| *i == visible_pos) { return *bounds; }
+        if let Some((_, bounds)) = self.presented.iter().find(|(i, _)| *i == visible_pos) {
+            return *bounds;
+        }
         let (row, col) = self.slot(visible_pos);
         let y = self.bands.row_top(row, self.pitch_y) - self.scroll_y + self.pad_y;
         let x = (col as f32) * self.pitch_x - self.scroll_x + self.pad_x;

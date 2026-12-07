@@ -498,9 +498,106 @@ struct ParallelTreeResult {
     cancelled: bool,
 }
 
-/// Copy a new tree of small files with conservative bounded parallelism.
-/// Existing destinations and mixed large-file trees stay on the sequential
-/// path, where merge/conflict semantics and chunk-level cancellation apply.
+fn parallel_copy_workers(source: &Path, destination: &Path) -> usize {
+    if source.to_string_lossy().starts_with(r"\\")
+        || destination.to_string_lossy().starts_with(r"\\")
+    {
+        return 2;
+    }
+    #[cfg(windows)]
+    {
+        let src_hdd = atlas_win_space::storage::incurs_seek_penalty(source);
+        let dst_hdd = atlas_win_space::storage::incurs_seek_penalty(destination);
+        if src_hdd == Some(true) || dst_hdd == Some(true) {
+            return 1;
+        }
+        if src_hdd == Some(false) && dst_hdd == Some(false) {
+            return std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(8)
+                .clamp(4, 12);
+        }
+        if dst_hdd == Some(false) || src_hdd == Some(false) {
+            return std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(6)
+                .clamp(4, 8);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(4, 8)
+}
+
+/// Schedule big files (>= 8 MiB) first descending so long copies start early,
+/// then interleave smaller files round-robin across destination parent folders
+/// so worker threads do not contend on the same NTFS directory lock.
+fn order_files_for_parallel_copy(mut files: Vec<(PathBuf, PathBuf, u64)>) -> Vec<(PathBuf, PathBuf, u64)> {
+    let mut big = Vec::new();
+    let mut by_parent: std::collections::HashMap<PathBuf, Vec<(PathBuf, PathBuf, u64)>> =
+        std::collections::HashMap::new();
+    let mut parent_order: Vec<PathBuf> = Vec::new();
+    for item in files.drain(..) {
+        if item.2 >= NATIVE_SMALL_FILE_MAX {
+            big.push(item);
+        } else {
+            let parent = item
+                .1
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            if !by_parent.contains_key(&parent) {
+                parent_order.push(parent.clone());
+            }
+            by_parent.entry(parent).or_default().push(item);
+        }
+    }
+    big.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+    let mut ordered = Vec::with_capacity(big.len() + by_parent.values().map(Vec::len).sum::<usize>());
+    ordered.extend(big);
+
+    let mut queues: Vec<std::collections::VecDeque<(PathBuf, PathBuf, u64)>> = parent_order
+        .into_iter()
+        .filter_map(|p| by_parent.remove(&p).map(std::collections::VecDeque::from))
+        .collect();
+    let mut any = true;
+    while any {
+        any = false;
+        for q in &mut queues {
+            if let Some(item) = q.pop_front() {
+                ordered.push(item);
+                any = true;
+            }
+        }
+    }
+    ordered
+}
+
+fn copy_one_fast(
+    source: &Path,
+    target: &Path,
+    size: u64,
+    cancel: &AtomicBool,
+) -> std::io::Result<u64> {
+    #[cfg(windows)]
+    {
+        if size >= 16 * 1024 * 1024 {
+            if let Ok(true) = atlas_win_space::try_block_clone(source, target) {
+                return Ok(size);
+            }
+        }
+        if size > NATIVE_SMALL_FILE_MAX {
+            return atlas_win_space::copy_file2(source, target, cancel, |_, _| {});
+        }
+    }
+    let _ = cancel;
+    std::fs::copy(source, target)
+}
+
+/// Copy a new directory tree using seek-penalty-aware parallel workers,
+/// big-first + round-robin folder interleaving, block-clone offload, and CopyFile2.
+/// Existing destinations stay on the recursive merge/conflict path.
 async fn try_copy_small_tree_parallel(
     src: &Path,
     dst: &Path,
@@ -513,17 +610,10 @@ async fn try_copy_small_tree_parallel(
     let destination = dst.to_path_buf();
     let cancel = ctx.cancel.clone();
     let worker_cancel = cancel.clone();
-    let worker_count = if source.to_string_lossy().starts_with(r"\\")
-        || destination.to_string_lossy().starts_with(r"\\")
-    {
-        2
-    } else {
-        4
-    };
+    let worker_count = parallel_copy_workers(&source, &destination);
     let (progress_tx, progress_rx) = flume::bounded(64);
     let mut worker = tokio::task::spawn_blocking(move || -> Option<ParallelTreeResult> {
-        use rayon::prelude::*;
-        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
 
         let mut directories = Vec::new();
         let mut files = Vec::new();
@@ -532,19 +622,19 @@ async fn try_copy_small_tree_parallel(
                 Ok(entry) => entry,
                 Err(_) => return None,
             };
+            if entry.path_is_symlink() {
+                return None;
+            }
             let relative = entry.path().strip_prefix(&source).ok()?.to_path_buf();
             let target = destination.join(relative);
             if entry.file_type().is_dir() {
                 directories.push(target);
             } else if entry.file_type().is_file() {
                 let size = entry.metadata().ok()?.len();
-                if size > NATIVE_SMALL_FILE_MAX {
-                    return None;
-                }
                 files.push((entry.path().to_path_buf(), target, size));
             }
         }
-        if files.len() < 32 {
+        if files.len() < 2 {
             return None;
         }
         if std::fs::create_dir(&destination).is_err() {
@@ -560,32 +650,39 @@ async fn try_copy_small_tree_parallel(
             }
         }
 
+        let files = order_files_for_parallel_copy(files);
         let bytes_done = AtomicU64::new(0);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(worker_count)
-            .thread_name(|index| format!("atlas-copy-{index}"))
-            .build()
-            .ok()?;
-        let outcomes = pool.install(|| {
-            files
-                .par_iter()
-                .filter_map(|(source, target, size)| {
+        let next_idx = AtomicUsize::new(0);
+        let threads = worker_count.min(files.len()).max(1);
+        let errors = std::sync::Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
                     if worker_cancel.load(Ordering::Relaxed) {
-                        return None;
+                        break;
                     }
-                    match std::fs::copy(source, target) {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= files.len() {
+                        break;
+                    }
+                    let (ref src_file, ref dst_file, size) = files[idx];
+                    match copy_one_fast(src_file, dst_file, size, &worker_cancel) {
                         Ok(_) => {
-                            let done = bytes_done.fetch_add(*size, Ordering::Relaxed) + *size;
-                            let _ = progress_tx.try_send((done, source.clone()));
-                            None
+                            let done = bytes_done.fetch_add(size, Ordering::Relaxed) + size;
+                            let _ = progress_tx.try_send((done, src_file.clone()));
                         }
-                        Err(error) => Some((source.clone(), error)),
+                        Err(error) => {
+                            if let Ok(mut guard) = errors.lock() {
+                                guard.push((src_file.clone(), error));
+                            }
+                        }
                     }
-                })
-                .collect()
+                });
+            }
         });
         Some(ParallelTreeResult {
-            errors: outcomes,
+            errors: errors.into_inner().unwrap_or_default(),
             cancelled: worker_cancel.load(Ordering::Relaxed),
         })
     });
@@ -1562,9 +1659,17 @@ mod tests {
             on_conflict: Resolution::Rename,
         }];
         let report = run(pairs, TransferKind::Copy, not_cancelled()).await;
-        assert!(report.errors.is_empty(), "copy had errors: {:?}", report.errors);
+        assert!(
+            report.errors.is_empty(),
+            "copy had errors: {:?}",
+            report.errors
+        );
         assert!(dst.exists());
         let dst_mode = std::fs::metadata(&dst).unwrap().permissions().mode();
-        assert_eq!(dst_mode & 0o111, 0o111, "execute bits preserved: {dst_mode:o}");
+        assert_eq!(
+            dst_mode & 0o111,
+            0o111,
+            "execute bits preserved: {dst_mode:o}"
+        );
     }
 }

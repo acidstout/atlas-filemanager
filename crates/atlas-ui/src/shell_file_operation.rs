@@ -9,8 +9,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use windows::core::{implement, Ref, HRESULT, PCWSTR};
 use windows::core::Interface as _;
+use windows::core::{implement, Ref, HRESULT, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -23,49 +23,92 @@ pub(crate) fn create_shortcut(source: PathBuf, destination: PathBuf) -> Result<P
     let error_path = source.clone();
     std::thread::spawn(move || {
         let run = || -> Result<PathBuf, OpError> {
-            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }
-                .map_err(|error| OpError { path: source.clone(), kind: error_kind(&error) })?;
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }.map_err(|error| {
+                OpError {
+                    path: source.clone(),
+                    kind: error_kind(&error),
+                }
+            })?;
             let _apartment = Apartment;
-            let name = source.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_else(|| {
-                // A copied drive root has no file_name; a literal `C:\` is not
-                // a valid Windows filename for its link.
-                let label: String = source.to_string_lossy().chars().filter(|ch| ch.is_alphanumeric()).collect();
-                if label.is_empty() { "Drive".into() } else { label.into() }
-            });
+            let name = source
+                .file_name()
+                .map(std::ffi::OsStr::to_os_string)
+                .unwrap_or_else(|| {
+                    // A copied drive root has no file_name; a literal `C:\` is not
+                    // a valid Windows filename for its link.
+                    let label: String = source
+                        .to_string_lossy()
+                        .chars()
+                        .filter(|ch| ch.is_alphanumeric())
+                        .collect();
+                    if label.is_empty() {
+                        "Drive".into()
+                    } else {
+                        label.into()
+                    }
+                });
             let suffix = rust_i18n::t!("shortcut_filename_suffix");
             let mut counter = 1u32;
             let target = loop {
                 let mut link_name = name.clone();
                 link_name.push(format!(" - {suffix}"));
-                if counter > 1 { link_name.push(format!(" ({counter})")); }
+                if counter > 1 {
+                    link_name.push(format!(" ({counter})"));
+                }
                 link_name.push(".lnk");
                 let path = destination.join(link_name);
-                match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                    Ok(file) => { drop(file); break path; }
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(file) => {
+                        drop(file);
+                        break path;
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         counter = counter.checked_add(1).ok_or_else(|| OpError {
-                            path: path.clone(), kind: OpErrorKind::Msg("Too many shortcuts".into()) })?;
-                    },
-                    Err(error) => return Err(OpError { path, kind: OpErrorKind::Msg(error.to_string()) }),
+                            path: path.clone(),
+                            kind: OpErrorKind::Msg("Too many shortcuts".into()),
+                        })?;
+                    }
+                    Err(error) => {
+                        return Err(OpError {
+                            path,
+                            kind: OpErrorKind::Msg(error.to_string()),
+                        })
+                    }
                 }
             };
             let save = || -> windows::core::Result<()> {
                 unsafe {
                     let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_ALL)?;
                     link.SetPath(PCWSTR(wide(source.as_os_str()).as_ptr()))?;
-                    if let Some(parent) = source.parent() { link.SetWorkingDirectory(PCWSTR(wide(parent.as_os_str()).as_ptr()))?; }
+                    if let Some(parent) = source.parent() {
+                        link.SetWorkingDirectory(PCWSTR(wide(parent.as_os_str()).as_ptr()))?;
+                    }
                     let persistence: windows::Win32::System::Com::IPersistFile = link.cast()?;
                     persistence.Save(PCWSTR(wide(target.as_os_str()).as_ptr()), true)
                 }
             };
             if let Err(error) = save() {
                 let _ = std::fs::remove_file(&target);
-                return Err(OpError { path: target, kind: error_kind(&error) });
+                return Err(OpError {
+                    path: target,
+                    kind: error_kind(&error),
+                });
             }
             Ok(target)
         };
         run()
-    }).join().unwrap_or_else(|_| Err(OpError { path: error_path, kind: OpErrorKind::Msg("Windows shortcut worker failed".into()) }))
+    })
+    .join()
+    .unwrap_or_else(|_| {
+        Err(OpError {
+            path: error_path,
+            kind: OpErrorKind::Msg("Windows shortcut worker failed".into()),
+        })
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -132,7 +175,7 @@ struct ItemResult {
 
 #[implement(IFileOperationProgressSink)]
 struct Progress {
-    source: PathBuf,
+    source: IShellItem,
     state: Arc<Mutex<ItemResult>>,
     cancel: Arc<AtomicBool>,
 }
@@ -147,18 +190,17 @@ impl Progress {
         }
     }
     fn record(&self, result: HRESULT, original: Ref<'_, IShellItem>, item: Ref<'_, IShellItem>) {
-        if let Ok(mut state) = self.state.lock() {
+        if let Some(mut state) = self.state.lock().or_else(atlas_model::sync::recover).ok() {
             if result.is_err() || result == COPYENGINE_S_USER_IGNORED {
                 state.failure.get_or_insert(result);
             }
             // Windows invokes the same sink for descendants. Keep the top-level
-            // destination for Undo instead of the last copied child path.
-            if original
-                .as_ref()
-                .and_then(|item| shell_path(item).ok())
-                .as_deref()
-                == Some(self.source.as_path())
-            {
+            // destination for Undo instead of the last copied child path. The
+            // Shell may expand 8.3 names or change path casing in callbacks.
+            if original.as_ref().is_some_and(|item| unsafe {
+                item.Compare(&self.source, SICHINT_CANONICAL.0 as u32)
+                    .is_ok_and(|order| order == 0)
+            }) {
                 state.result = Some(result);
                 state.destination = item.as_ref().and_then(|item| shell_path(item).ok());
             }
@@ -342,10 +384,15 @@ fn execute_sta(
         let operation_api: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
         let mut flags = FOF_NOCONFIRMMKDIR | FOFX_EARLYFAILURE;
-        let private = atlas_core::vault::live::is_private(operation.source()) || match &operation {
-            Operation::Copy { destination, .. } | Operation::Move { destination, .. } | Operation::Rename { destination, .. } => atlas_core::vault::live::is_private(destination),
-            Operation::Delete { .. } => false,
-        };
+        let private = atlas_core::vault::live::is_private(operation.source())
+            || match &operation {
+                Operation::Copy { destination, .. }
+                | Operation::Move { destination, .. }
+                | Operation::Rename { destination, .. } => {
+                    atlas_core::vault::live::is_private(destination)
+                }
+                Operation::Delete { .. } => false,
+            };
         if !private && !matches!(operation, Operation::Delete { recycle: false, .. }) {
             flags |= FOF_ALLOWUNDO | FOFX_ADDUNDORECORD;
         }
@@ -382,16 +429,16 @@ fn execute_sta(
                 operation_api.SetOwnerWindow(HWND(owner as *mut _))?;
             }
         }
+        let source_wide = wide(source.as_os_str());
+        let item: IShellItem =
+            unsafe { SHCreateItemFromParsingName(PCWSTR(source_wide.as_ptr()), None)? };
         let state = Arc::new(Mutex::new(ItemResult::default()));
         let sink: IFileOperationProgressSink = Progress {
-            source: source.clone(),
+            source: item.clone(),
             state: state.clone(),
             cancel,
         }
         .into();
-        let source_wide = wide(source.as_os_str());
-        let item: IShellItem =
-            unsafe { SHCreateItemFromParsingName(PCWSTR(source_wide.as_ptr()), None)? };
         unsafe {
             let copying = matches!(operation, Operation::Copy { .. });
             match operation {
@@ -570,6 +617,155 @@ pub(crate) async fn transfer_with_fallback(
     tokio::join!(core, forward);
 }
 
+fn execute_delete_batch_sta(
+    sources: Vec<PathBuf>,
+    recycle: bool,
+    owner: Option<isize>,
+    cancel: Arc<AtomicBool>,
+    interactive: bool,
+) -> (Vec<PathBuf>, Vec<OpError>) {
+    let mut completed = Vec::new();
+    let mut errors = Vec::new();
+    if sources.is_empty() {
+        return (completed, errors);
+    }
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() };
+    if let Err(err) = init {
+        for path in sources {
+            errors.push(OpError {
+                path,
+                kind: error_kind(&err),
+            });
+        }
+        return (completed, errors);
+    }
+    let _apartment = Apartment;
+    let operation_api: windows::core::Result<IFileOperation> =
+        unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) };
+    let Ok(operation_api) = operation_api else {
+        let err = operation_api.unwrap_err();
+        for path in sources {
+            errors.push(OpError {
+                path,
+                kind: error_kind(&err),
+            });
+        }
+        return (completed, errors);
+    };
+
+    let mut flags = FOF_NOCONFIRMMKDIR;
+    if recycle {
+        flags |= FOF_ALLOWUNDO | FOFX_ADDUNDORECORD | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
+    } else {
+        flags |= FOF_NOCONFIRMATION;
+    }
+    if interactive {
+        flags |= FOFX_SHOWELEVATIONPROMPT;
+    } else {
+        flags |= FOF_SILENT | FOF_NOERRORUI | FOF_NOCONFIRMATION;
+    }
+    if let Err(err) = unsafe {
+        operation_api.SetOperationFlags(flags).and_then(|()| {
+            if let Some(owner) = owner {
+                operation_api.SetOwnerWindow(HWND(owner as *mut _))
+            } else {
+                Ok(())
+            }
+        })
+    } {
+        for path in sources {
+            errors.push(OpError {
+                path,
+                kind: error_kind(&err),
+            });
+        }
+        return (completed, errors);
+    }
+
+    let mut queued: Vec<(PathBuf, Arc<Mutex<ItemResult>>)> = Vec::with_capacity(sources.len());
+    for source in sources {
+        if cancel.load(Ordering::Relaxed) {
+            errors.push(OpError {
+                path: source,
+                kind: OpErrorKind::Cancelled,
+            });
+            continue;
+        }
+        let source_wide = wide(source.as_os_str());
+        let item: windows::core::Result<IShellItem> =
+            unsafe { SHCreateItemFromParsingName(PCWSTR(source_wide.as_ptr()), None) };
+        let Ok(item) = item else {
+            errors.push(OpError {
+                path: source,
+                kind: error_kind(&item.unwrap_err()),
+            });
+            continue;
+        };
+        let state = Arc::new(Mutex::new(ItemResult::default()));
+        let sink: IFileOperationProgressSink = Progress {
+            source: item.clone(),
+            state: state.clone(),
+            cancel: cancel.clone(),
+        }
+        .into();
+        if let Err(err) = unsafe { operation_api.DeleteItem(&item, &sink) } {
+            errors.push(OpError {
+                path: source,
+                kind: error_kind(&err),
+            });
+            continue;
+        }
+        queued.push((source, state));
+    }
+
+    if !queued.is_empty() {
+        let perform_res = unsafe { operation_api.PerformOperations() };
+        let aborted = unsafe { operation_api.GetAnyOperationsAborted() }
+            .is_ok_and(|b| b.as_bool());
+        for (path, state) in queued {
+            let item_hr = state
+                .lock()
+                .ok()
+                .and_then(|s| s.failure.or(s.result));
+            match item_hr {
+                Some(hr) if hr.is_ok() && hr != COPYENGINE_S_USER_IGNORED => {
+                    completed.push(path);
+                }
+                Some(hr) if hr == COPYENGINE_S_USER_IGNORED => {
+                    errors.push(OpError {
+                        path,
+                        kind: OpErrorKind::Cancelled,
+                    });
+                }
+                Some(hr) => {
+                    errors.push(OpError {
+                        path,
+                        kind: error_kind(&windows::core::Error::from_hresult(hr)),
+                    });
+                }
+                None if aborted || cancel.load(Ordering::Relaxed) => {
+                    errors.push(OpError {
+                        path,
+                        kind: OpErrorKind::Cancelled,
+                    });
+                }
+                None => match &perform_res {
+                    Ok(()) if !path.exists() => completed.push(path),
+                    Ok(()) => errors.push(OpError {
+                        path,
+                        kind: OpErrorKind::Cancelled,
+                    }),
+                    Err(err) => errors.push(OpError {
+                        path,
+                        kind: error_kind(err),
+                    }),
+                },
+            }
+        }
+    }
+    (completed, errors)
+}
+
 pub(crate) async fn delete_files(
     paths: Vec<PathBuf>,
     recycle: bool,
@@ -582,15 +778,9 @@ pub(crate) async fn delete_files(
     use atlas_model::app_state::BgResult;
     let mut errors = Vec::new();
     let mut completed = Vec::new();
-    let total = paths.len() as u64;
-    for (index, path) in paths.into_iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            errors.push(OpError {
-                path,
-                kind: OpErrorKind::Cancelled,
-            });
-            break;
-        }
+    let mut eligible = Vec::with_capacity(paths.len());
+
+    for path in paths {
         if recycle && atlas_core::fs::paths::wsl_distro_name(&path).is_some() {
             errors.push(OpError {
                 path,
@@ -598,36 +788,102 @@ pub(crate) async fn delete_files(
             });
             continue;
         }
-        let _ = tx.send(BgResult::OpProgress {
-            id,
-            done: index as u64,
-            total,
-            bytes_done: 0,
-            bytes_total: 0,
-            current_file: path.clone(),
-        });
-        let operation = Operation::Delete {
-            source: path.clone(),
-            recycle,
-        };
-        let flag = cancel.clone();
-        let result =
-            tokio::task::spawn_blocking(move || execute(operation, owner, flag, true)).await;
-        match result {
-            Ok(Ok(_)) => completed.push(path),
-            Ok(Err(error)) => {
-                let cancelled = error.kind == OpErrorKind::Cancelled;
-                errors.push(error);
-                if cancelled {
-                    break;
+        eligible.push(path);
+    }
+
+    // Separate private vault paths (must go through shell/permanent path without fast NTFS recycle).
+    let (mut fast_paths, mut fallback): (Vec<PathBuf>, Vec<PathBuf>) = eligible
+        .into_iter()
+        .partition(|p| !atlas_core::vault::live::is_private(p));
+
+    if !fast_paths.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let tx_progress = tx.clone();
+        let cancel_fast = cancel.clone();
+        let fast_report = tokio::task::spawn_blocking(move || {
+            let mut report_progress = |done: u64, total: u64, current: &Path| {
+                let _ = tx_progress.send(BgResult::OpProgress {
+                    id,
+                    done,
+                    total,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    current_file: current.to_path_buf(),
+                });
+            };
+            if recycle {
+                atlas_win_space::fast_delete::recycle_fast(
+                    &fast_paths,
+                    &cancel_fast,
+                    &mut report_progress,
+                )
+            } else {
+                atlas_win_space::fast_delete::delete_permanent_parallel(
+                    &fast_paths,
+                    &cancel_fast,
+                    &mut report_progress,
+                )
+            }
+        })
+        .await;
+
+        match fast_report {
+            Ok(report) => {
+                completed.extend(report.completed);
+                fallback.extend(report.fallback);
+                if report.cancelled {
+                    errors.push(OpError {
+                        path: PathBuf::new(),
+                        kind: OpErrorKind::Cancelled,
+                    });
                 }
             }
-            Err(error) => errors.push(OpError {
-                path,
-                kind: OpErrorKind::Msg(error.to_string()),
-            }),
+            Err(err) => {
+                errors.push(OpError {
+                    path: PathBuf::new(),
+                    kind: OpErrorKind::Msg(err.to_string()),
+                });
+            }
+        }
+    } else if !fast_paths.is_empty() {
+        fallback.append(&mut fast_paths);
+    }
+
+    // Escalate any remaining items (locked, needs UAC, non-NTFS/removable recycle, vault)
+    // in ONE batched STA IFileOperation session instead of spawning one thread per file.
+    if !fallback.is_empty() && !cancel.load(Ordering::Relaxed) {
+        if let Some(first) = fallback.first() {
+            let _ = tx.send(BgResult::OpProgress {
+                id,
+                done: completed.len() as u64,
+                total: (completed.len() + fallback.len()) as u64,
+                bytes_done: 0,
+                bytes_total: 0,
+                current_file: first.clone(),
+            });
+        }
+        let flag = cancel.clone();
+        let batch_result = tokio::task::spawn_blocking(move || {
+            std::thread::Builder::new()
+                .name("atlas-shell-delete-batch".into())
+                .spawn(move || execute_delete_batch_sta(fallback, recycle, owner, flag, true))
+                .ok()
+                .and_then(|h| h.join().ok())
+        })
+        .await;
+        match batch_result {
+            Ok(Some((batch_ok, batch_err))) => {
+                completed.extend(batch_ok);
+                errors.extend(batch_err);
+            }
+            _ => {
+                errors.push(OpError {
+                    path: PathBuf::new(),
+                    kind: OpErrorKind::Msg("Windows shell delete batch worker failed".into()),
+                });
+            }
         }
     }
+
     if !completed.is_empty() {
         let _ = tx.send(BgResult::PathsDeleted(completed));
     }
@@ -686,7 +942,11 @@ mod tests {
         let bytes = std::fs::read(&first).unwrap();
         let second = create_shortcut(source.clone(), fixture.0.clone()).unwrap();
         assert_ne!(first, second);
-        assert!(second.file_name().unwrap().to_string_lossy().ends_with(" (2).lnk"));
+        assert!(second
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(" (2).lnk"));
         assert_eq!(std::fs::read(&first).unwrap(), bytes);
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
@@ -694,9 +954,15 @@ mod tests {
             for path in [first, second] {
                 let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_ALL).unwrap();
                 let persistence: windows::Win32::System::Com::IPersistFile = link.cast().unwrap();
-                persistence.Load(PCWSTR(wide(path.as_os_str()).as_ptr()), windows::Win32::System::Com::STGM_READ).unwrap();
+                persistence
+                    .Load(
+                        PCWSTR(wide(path.as_os_str()).as_ptr()),
+                        windows::Win32::System::Com::STGM_READ,
+                    )
+                    .unwrap();
                 let mut buffer = [0u16; 32768];
-                link.GetPath(&mut buffer, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).unwrap();
+                link.GetPath(&mut buffer, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+                    .unwrap();
                 let length = buffer.iter().position(|&unit| unit == 0).unwrap();
                 let resolved = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
                 assert_eq!(resolved, source);
@@ -715,7 +981,18 @@ mod tests {
                 std::process::id()
             ));
             std::fs::create_dir(&path).unwrap();
-            Self(path)
+            // Shell results use long paths even when TEMP contains RUNNER~1.
+            let mut buffer = [0u16; 32768];
+            let length = unsafe {
+                windows::Win32::Storage::FileSystem::GetLongPathNameW(
+                    PCWSTR(wide(path.as_os_str()).as_ptr()),
+                    Some(&mut buffer),
+                )
+            } as usize;
+            assert!(length > 0 && length < buffer.len());
+            Self(PathBuf::from(std::ffi::OsString::from_wide(
+                &buffer[..length],
+            )))
         }
         fn run(&self, operation: Operation) -> Option<PathBuf> {
             assert!(
@@ -730,6 +1007,39 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn native_copy_accepts_short_source_paths_and_keeps_top_level_result() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source with a long filename.txt");
+        std::fs::write(&source, b"short-path fixture").unwrap();
+        let mut buffer = [0u16; 32768];
+        let length = unsafe {
+            windows::Win32::Storage::FileSystem::GetShortPathNameW(
+                PCWSTR(wide(source.as_os_str()).as_ptr()),
+                Some(&mut buffer),
+            )
+        } as usize;
+        assert!(length > 0 && length < buffer.len());
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+        let destination = fixture.0.join("short-path-copy.txt");
+        assert_eq!(
+            execute(
+                Operation::Copy {
+                    source: short,
+                    destination: destination.clone(),
+                    conflict: Resolution::Rename,
+                },
+                None,
+                Arc::new(AtomicBool::new(false)),
+                false,
+            )
+            .unwrap(),
+            Some(destination.clone())
+        );
+        assert_eq!(std::fs::read(destination).unwrap(), b"short-path fixture");
+        assert!(source.exists());
+    }
+
     #[test]
     fn native_copy_move_rename_delete_and_collision_use_real_windows_shell() {
         let fixture = Fixture::new();

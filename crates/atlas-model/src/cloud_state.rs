@@ -67,6 +67,10 @@ pub struct CloudState {
     pub show_transfers: bool,
     /// ID of the remote currently being renamed (`None` = overlay closed).
     pub renaming_remote_id: Option<RemoteId>,
+    /// SMB shares opened through the OS (Windows), listed under Network.
+    pub network_shares: Vec<crate::network_share::NetworkShare>,
+    /// A share connection is in flight; the add dialog stays open until it ends.
+    pub share_connecting: bool,
 }
 
 impl CloudState {

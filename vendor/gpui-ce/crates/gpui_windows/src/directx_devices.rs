@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use itertools::Itertools;
+use parking_lot::Mutex;
 use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
@@ -40,6 +43,9 @@ pub(crate) struct DirectXDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    pub(crate) is_warp: bool,
+    pub(crate) prebuilt_pipelines:
+        Arc<Mutex<Option<crate::directx_renderer::DirectXRenderPipelines>>>,
 }
 
 impl DirectXDevices {
@@ -64,6 +70,54 @@ impl DirectXDevices {
             dxgi_factory,
             device,
             device_context,
+            is_warp: false,
+            prebuilt_pipelines: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Precompile the renderer's D3D11 shader pipelines on the current thread
+    /// (typically the background hardware-GPU upgrade thread) so the UI thread
+    /// does not stall for ~120-150 ms compiling HLSL during the WARP -> GPU swap.
+    pub(crate) fn precompile_pipelines(&self) {
+        if let Some(pipelines) =
+            crate::directx_renderer::DirectXRenderPipelines::new(&self.device).log_err()
+        {
+            *self.prebuilt_pipelines.lock() = Some(pipelines);
+        }
+    }
+
+    /// Create a D3D11 WARP software device for fast startup (~5-10 ms), bypassing
+    /// the ~150-220 ms discrete GPU driver init (`nvwgf2umx.dll` / `aticfx64.dll`)
+    /// before Frame 1 is presented. The platform upgrades to hardware GPU off-thread
+    /// immediately after Frame 1 reaches the screen.
+    pub(crate) fn new_warp() -> Result<Self> {
+        let debug_layer_available = check_debug_layer_available();
+        let dxgi_factory =
+            get_dxgi_factory(debug_layer_available).context("Creating DXGI factory (WARP)")?;
+        let adapter: IDXGIAdapter1 = unsafe {
+            dxgi_factory
+                .EnumWarpAdapter()
+                .context("Enumerating DXGI WARP adapter")?
+        };
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let mut feature_level = D3D_FEATURE_LEVEL::default();
+        let device = get_device(
+            &adapter,
+            Some(&mut context),
+            Some(&mut feature_level),
+            debug_layer_available,
+        )
+        .context("Creating WARP D3D11 device")?;
+        let device_context =
+            context.context("D3D11CreateDevice (WARP) returned no device context")?;
+        log::info!("Created fast-boot WARP device (feature level {:?}).", feature_level);
+        Ok(Self {
+            adapter,
+            dxgi_factory,
+            device,
+            device_context,
+            is_warp: true,
+            prebuilt_pipelines: Arc::new(Mutex::new(None)),
         })
     }
 }

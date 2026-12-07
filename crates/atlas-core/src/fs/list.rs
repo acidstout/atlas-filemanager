@@ -1,5 +1,5 @@
-use atlas_model::pane::FolderOrder;
 use atlas_model::file_entry::{FileEntry, FileKind, SortColumn, SortDir};
+use atlas_model::pane::FolderOrder;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use unicode_casefold::UnicodeCaseFold;
@@ -16,9 +16,66 @@ fn cached_attributes(metadata: Option<&std::fs::Metadata>) -> u32 {
     }
 }
 
+/// Zero-allocation ASCII fast-path for [`natural_cmp`]. Exact same ordering
+/// semantics as the Unicode path for ASCII filenames.
+#[inline]
+fn natural_cmp_ascii(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let x = a[i];
+        let y = b[j];
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            let mut az = 0usize;
+            while i < a.len() && a[i] == b'0' {
+                i += 1;
+                az += 1;
+            }
+            let mut bz = 0usize;
+            while j < b.len() && b[j] == b'0' {
+                j += 1;
+                bz += 1;
+            }
+            let a_start = i;
+            let mut av = Some(0u64);
+            while i < a.len() && a[i].is_ascii_digit() {
+                av = av.and_then(|v| v.checked_mul(10)?.checked_add(u64::from(a[i] - b'0')));
+                i += 1;
+            }
+            let b_start = j;
+            let mut bv = Some(0u64);
+            while j < b.len() && b[j].is_ascii_digit() {
+                bv = bv.and_then(|v| v.checked_mul(10)?.checked_add(u64::from(b[j] - b'0')));
+                j += 1;
+            }
+            let ord = match (av, bv) {
+                (Some(av), Some(bv)) => av.cmp(&bv),
+                _ => (i - a_start)
+                    .cmp(&(j - b_start))
+                    .then_with(|| a[a_start..i].cmp(&b[b_start..j])),
+            }
+            .then_with(|| az.cmp(&bz));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j))
+}
+
 /// Unicode default case folding with unsigned natural numeric ordering. Runs
 /// larger than u64 remain correctly ordered without overflowing or allocating.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return natural_cmp_ascii(a.as_bytes(), b.as_bytes());
+    }
     use std::cmp::Ordering;
     let mut a = a.case_fold().peekable();
     let mut b = b.case_fold().peekable();
@@ -101,7 +158,10 @@ pub async fn list_branch_dir_with_preview(
 
         while let Some(current_dir) = queue.pop_front() {
             if super::scan_policy::is_scan_excluded(&current_dir)
-                || super::preview::is_cloud_placeholder(&current_dir) { continue; }
+                || super::preview::is_cloud_placeholder(&current_dir)
+            {
+                continue;
+            }
             let directory = atlas_model::file_entry::EntryDirectory::new(current_dir.clone());
             let read_dir = match std::fs::read_dir(&current_dir) {
                 Ok(rd) => rd,
@@ -143,17 +203,23 @@ pub async fn list_branch_dir_with_preview(
                 );
 
                 let is_hidden = crate::util::display::is_hidden(&path);
-                entries.push(FileEntry::in_directory(atlas_model::file_entry::FileEntryData {
-                    name: name.into(),
-                    path,
-                    kind,
-                    size,
-                    modified,
-                    _is_hidden: is_hidden,
-                    _is_symlink: is_symlink,
-                    archive_root: None,
-                    recycle_info: None,
-                }, directory.clone()).with_native_metadata(cached_attributes(meta.as_ref()), 0));
+                entries.push(
+                    FileEntry::in_directory(
+                        atlas_model::file_entry::FileEntryData {
+                            name: name.into(),
+                            path,
+                            kind,
+                            size,
+                            modified,
+                            _is_hidden: is_hidden,
+                            _is_symlink: is_symlink,
+                            archive_root: None,
+                            recycle_info: None,
+                        },
+                        directory.clone(),
+                    )
+                    .with_native_metadata(cached_attributes(meta.as_ref()), 0),
+                );
                 if entries.len() % 256 == 0 {
                     let mut snapshot = entries.clone();
                     sort_entries(&mut snapshot, &sort_col, &sort_dir, false);
@@ -187,16 +253,15 @@ pub async fn list_dir_with_preview(
         {
             let directory = atlas_model::file_entry::EntryDirectory::new(dir.clone());
             let mut entries = Vec::new();
+            let mut file_ids: Vec<u128> = Vec::new();
             let mut preview = Some(preview);
             // Unsupported filesystems/providers transparently retain read_dir.
             let native = atlas_win_space::directory::enumerate(&dir, |raw| {
-                let hidden = raw.attributes & (0x2 | 0x4) != 0
-                    || raw.name.to_string_lossy().starts_with('.');
-                if !show_hidden && hidden && !raw.name.to_string_lossy().starts_with(crate::vault::PREFIX) {
+                let name = raw.name.to_string_lossy();
+                let hidden = raw.attributes & (0x2 | 0x4) != 0 || name.starts_with('.');
+                if !show_hidden && hidden && !name.starts_with(crate::vault::PREFIX) {
                     return;
                 }
-                let path = dir.join(&raw.name);
-                let name = raw.name.to_string_lossy().into_owned();
                 let is_dir = raw.attributes & 0x10 != 0;
                 let symlink = matches!(raw.reparse_tag, 0xA000000C | 0xA0000003);
                 let modified =
@@ -214,25 +279,39 @@ pub async fn list_dir_with_preview(
                                 std::time::UNIX_EPOCH.checked_sub(duration)
                             }
                         });
-
-                entries.push(FileEntry::in_directory(atlas_model::file_entry::FileEntryData {
-                    name: name.into(),
-                    path,
-                    kind: if symlink {
-                        FileKind::Symlink
-                    } else if is_dir {
-                        FileKind::Dir
-                    } else {
-                        FileKind::File
-                    },
-                    size: (!is_dir && !symlink).then_some(raw.size),
+                let fid = u128::from_le_bytes(raw.file_id);
+                let file_id_index = if fid != 0 {
+                    match u32::try_from(file_ids.len()) {
+                        Ok(idx) if idx != u32::MAX => {
+                            file_ids.push(fid);
+                            idx
+                        }
+                        _ => u32::MAX,
+                    }
+                } else {
+                    u32::MAX
+                };
+                let kind = if symlink {
+                    FileKind::Symlink
+                } else if is_dir {
+                    FileKind::Dir
+                } else {
+                    FileKind::File
+                };
+                entries.push(FileEntry::from_native_entry(
+                    name.as_ref().into(),
+                    kind,
+                    (!is_dir && !symlink).then_some(raw.size),
                     modified,
-                    _is_hidden: hidden,
-                    _is_symlink: symlink,
-                    archive_root: None,
-                    recycle_info: None,
-                }, directory.clone()).with_native_reparse_metadata(raw.attributes, u128::from_le_bytes(raw.file_id), raw.reparse_tag));
+                    hidden,
+                    symlink,
+                    directory.clone(),
+                    raw.attributes,
+                    file_id_index,
+                    raw.reparse_tag,
+                ));
                 if entries.len() == 256 {
+                    directory.set_file_ids(file_ids.clone());
                     let mut first = entries.clone();
                     sort_entries(&mut first, &sort_col, &sort_dir, folder_order);
                     if let Some(preview) = preview.take() {
@@ -241,6 +320,9 @@ pub async fn list_dir_with_preview(
                 }
             });
             if native.is_ok() {
+                if !file_ids.is_empty() {
+                    directory.set_file_ids(file_ids);
+                }
                 sort_entries(&mut entries, &sort_col, &sort_dir, folder_order);
                 return Ok(entries);
             }
@@ -280,7 +362,10 @@ fn list_dir_portable(
     for raw in std::fs::read_dir(&dir)? {
         let Ok(de) = raw else { continue };
         let path = de.path();
-        if !show_hidden && crate::util::display::is_hidden(&path) && !crate::vault::is_private_path(&path) {
+        if !show_hidden
+            && crate::util::display::is_hidden(&path)
+            && !crate::vault::is_private_path(&path)
+        {
             continue;
         }
         let Ok(ft) = de.file_type() else { continue };
@@ -318,17 +403,23 @@ fn list_dir_portable(
         if !show_hidden && is_hidden && !crate::vault::is_private_path(&path) {
             continue;
         }
-        entries.push(FileEntry::in_directory(atlas_model::file_entry::FileEntryData {
-            name: name.into(),
-            path,
-            kind,
-            size,
-            modified,
-            _is_hidden: is_hidden,
-            _is_symlink: is_symlink,
-            archive_root: None,
-            recycle_info: None,
-        }, directory.clone()).with_native_metadata(cached_attributes(meta.as_ref()), 0));
+        entries.push(
+            FileEntry::in_directory(
+                atlas_model::file_entry::FileEntryData {
+                    name: name.into(),
+                    path,
+                    kind,
+                    size,
+                    modified,
+                    _is_hidden: is_hidden,
+                    _is_symlink: is_symlink,
+                    archive_root: None,
+                    recycle_info: None,
+                },
+                directory.clone(),
+            )
+            .with_native_metadata(cached_attributes(meta.as_ref()), 0),
+        );
         if entries.len() == 256 {
             let mut first = entries.clone();
             sort_entries(&mut first, &sort_col, &sort_dir, folder_order);
@@ -391,30 +482,33 @@ pub async fn entry_for_path(path: &Path) -> Option<FileEntry> {
     let size = meta.is_file().then_some(meta.len());
     let modified = meta.modified().ok();
 
-
     // Watcher deltas must never invoke shell extensions or hydrate placeholders.
 
-    Some(FileEntry::from(atlas_model::file_entry::FileEntryData {
-        name: name.into(),
-        path: path.to_path_buf(),
-        kind,
-        size,
-        modified,
-        _is_hidden: {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                meta.file_attributes() & (0x2 | 0x4) != 0 || crate::util::display::is_hidden(path)
-            }
-            #[cfg(not(windows))]
-            {
-                crate::util::display::is_hidden(path)
-            }
-        },
-        _is_symlink: is_symlink,
-        archive_root: None,
-        recycle_info: None,
-    }).with_native_metadata(cached_attributes(Some(&meta)), 0))
+    Some(
+        FileEntry::from(atlas_model::file_entry::FileEntryData {
+            name: name.into(),
+            path: path.to_path_buf(),
+            kind,
+            size,
+            modified,
+            _is_hidden: {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    meta.file_attributes() & (0x2 | 0x4) != 0
+                        || crate::util::display::is_hidden(path)
+                }
+                #[cfg(not(windows))]
+                {
+                    crate::util::display::is_hidden(path)
+                }
+            },
+            _is_symlink: is_symlink,
+            archive_root: None,
+            recycle_info: None,
+        })
+        .with_native_metadata(cached_attributes(Some(&meta)), 0),
+    )
 }
 
 /// Quick, non-recursive stats for a folder-hover tooltip (Explorer-style): immediate
@@ -456,17 +550,35 @@ pub fn sort_entries(
     folder_order: impl Into<FolderOrder>,
 ) {
     let folder_order = folder_order.into();
-    entries.sort_by(|a, b| {
+    let n = entries.len();
+    if n <= 1 {
+        return;
+    }
+
+    // Pre-extract lowercased extensions once instead of O(N log N) allocations.
+    let exts: Vec<_> = if *col == SortColumn::Extension {
+        entries.iter().map(FileEntry::extension).collect()
+    } else {
+        Vec::new()
+    };
+
+    let cmp_indices = |ai: usize, bi: usize| {
+        let a = &entries[ai];
+        let b = &entries[bi];
         if folder_order != FolderOrder::Mixed {
-            let kind_ord = match (&a.kind(), &b.kind()) {
-                (FileKind::Dir, FileKind::Dir) => std::cmp::Ordering::Equal,
-                (FileKind::Dir, _) => std::cmp::Ordering::Less,
-                (_, FileKind::Dir) => std::cmp::Ordering::Greater,
-                _ => std::cmp::Ordering::Equal,
-            };
-            let kind_ord = if folder_order == FolderOrder::FoldersLast { kind_ord.reverse() } else { kind_ord };
-            if kind_ord != std::cmp::Ordering::Equal {
-                return kind_ord;
+            let a_dir = a.kind() == FileKind::Dir;
+            let b_dir = b.kind() == FileKind::Dir;
+            if a_dir != b_dir {
+                let kind_ord = if a_dir {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+                return if folder_order == FolderOrder::FoldersLast {
+                    kind_ord.reverse()
+                } else {
+                    kind_ord
+                };
             }
         }
 
@@ -474,7 +586,7 @@ pub fn sort_entries(
             SortColumn::Name | SortColumn::Kind => natural_cmp(&a.name, &b.name),
             SortColumn::Size => a.size().cmp(&b.size()),
             SortColumn::Modified => a.modified.cmp(&b.modified),
-            SortColumn::Extension => a.extension().cmp(&b.extension()),
+            SortColumn::Extension => exts[ai].cmp(&exts[bi]),
         }
         .then_with(|| natural_cmp(&a.name, &b.name))
         .then_with(|| a.name.cmp(&b.name));
@@ -484,7 +596,27 @@ pub fn sort_entries(
         } else {
             ord
         }
-    });
+    };
+
+    // Sort 4-byte indices instead of shuffling 64-byte FileEntry + Arc structs
+    // O(N log N) times, then apply the permutation in-place in O(N).
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    order.sort_unstable_by(|&a, &b| cmp_indices(a as usize, b as usize));
+    for i in 0..n {
+        if order[i] as usize == i {
+            continue;
+        }
+        let mut cur = i;
+        loop {
+            let next = order[cur] as usize;
+            order[cur] = cur as u32;
+            if next == i {
+                break;
+            }
+            entries.swap(cur, next);
+            cur = next;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -495,17 +627,43 @@ mod tests {
     fn three_folder_orders_respect_ascending_and_descending_sort() {
         use FolderOrder::{FoldersFirst, FoldersLast, Mixed};
         for (order, direction, expected) in [
-            (FoldersFirst, SortDir::Asc, ["b-dir", "d-dir", "a-file", "c-file"]),
-            (FoldersLast, SortDir::Asc, ["a-file", "c-file", "b-dir", "d-dir"]),
+            (
+                FoldersFirst,
+                SortDir::Asc,
+                ["b-dir", "d-dir", "a-file", "c-file"],
+            ),
+            (
+                FoldersLast,
+                SortDir::Asc,
+                ["a-file", "c-file", "b-dir", "d-dir"],
+            ),
             (Mixed, SortDir::Asc, ["a-file", "b-dir", "c-file", "d-dir"]),
-            (FoldersFirst, SortDir::Desc, ["d-dir", "b-dir", "c-file", "a-file"]),
-            (FoldersLast, SortDir::Desc, ["c-file", "a-file", "d-dir", "b-dir"]),
+            (
+                FoldersFirst,
+                SortDir::Desc,
+                ["d-dir", "b-dir", "c-file", "a-file"],
+            ),
+            (
+                FoldersLast,
+                SortDir::Desc,
+                ["c-file", "a-file", "d-dir", "b-dir"],
+            ),
             (Mixed, SortDir::Desc, ["d-dir", "c-file", "b-dir", "a-file"]),
         ] {
-            let mut entries = vec![entry("c-file", FileKind::File), entry("d-dir", FileKind::Dir),
-                entry("a-file", FileKind::File), entry("b-dir", FileKind::Dir)];
+            let mut entries = vec![
+                entry("c-file", FileKind::File),
+                entry("d-dir", FileKind::Dir),
+                entry("a-file", FileKind::File),
+                entry("b-dir", FileKind::Dir),
+            ];
             sort_entries(&mut entries, &SortColumn::Name, &direction, order);
-            assert_eq!(entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), expected);
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|entry| entry.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
         }
     }
 
@@ -519,18 +677,45 @@ mod tests {
         for order in FolderOrder::ALL {
             let preview = std::sync::Arc::new(std::sync::Mutex::new(None));
             let output = preview.clone();
-            let final_batch = list_dir_with_preview(fixture.path(), true, SortColumn::Name, SortDir::Asc,
-                order, move |batch| *output.lock().unwrap() = Some(batch)).await.unwrap();
-            let first_batch = preview.lock().unwrap().take().unwrap();
+            let final_batch = list_dir_with_preview(
+                fixture.path(),
+                true,
+                SortColumn::Name,
+                SortDir::Asc,
+                order,
+                move |batch| {
+                    *output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(batch)
+                },
+            )
+            .await
+            .unwrap();
+            let first_batch = preview
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .unwrap();
             assert_eq!(first_batch.len(), 256);
             assert_eq!(final_batch.len(), 261);
             for batch in [&first_batch, &final_batch] {
                 let mut sorted = batch.clone();
                 sort_entries(&mut sorted, &SortColumn::Name, &SortDir::Asc, order);
-                assert_eq!(batch.iter().map(|e| e.path()).collect::<Vec<_>>(), sorted.iter().map(|e| e.path()).collect::<Vec<_>>());
+                assert_eq!(
+                    batch.iter().map(|e| e.path()).collect::<Vec<_>>(),
+                    sorted.iter().map(|e| e.path()).collect::<Vec<_>>()
+                );
             }
-            assert_eq!(final_batch.iter().position(|entry| entry.kind() == FileKind::Dir),
-                Some(if order == FolderOrder::FoldersFirst { 0 } else { 260 }));
+            assert_eq!(
+                final_batch
+                    .iter()
+                    .position(|entry| entry.kind() == FileKind::Dir),
+                Some(if order == FolderOrder::FoldersFirst {
+                    0
+                } else {
+                    260
+                })
+            );
         }
     }
 

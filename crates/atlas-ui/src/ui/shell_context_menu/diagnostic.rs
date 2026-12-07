@@ -6,7 +6,12 @@ use gpui::{point, px, size, Entity, Keystroke, Window, WindowBounds, WindowOptio
 use gpui_component::{Root, ThemeRegistry, TitleBar};
 use std::{path::PathBuf, time::Instant};
 
-pub(crate) fn prepare_open_with(app: &Entity<App>, path: PathBuf, window: &mut Window, cx: &mut gpui::App) {
+pub(crate) fn prepare_open_with(
+    app: &Entity<App>,
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
     app.update(cx, |app, cx| {
         app.open_ctx_menu(vec![path], point(px(400.), px(140.)), window, cx);
         let menu = app.ctx_menu.as_mut().unwrap();
@@ -35,16 +40,64 @@ pub(crate) fn prepare_open_with(app: &Entity<App>, path: PathBuf, window: &mut W
     });
 }
 
-pub(crate) fn check_open_with(app: &Entity<App>, expanded: bool, cx: &gpui::App) -> anyhow::Result<()> {
+pub(crate) fn check_open_with(
+    app: &Entity<App>,
+    expanded: bool,
+    cx: &gpui::App,
+) -> anyhow::Result<()> {
     let app = app.read(cx);
     let rows = app.ctx_menu_rows("", "");
-    ensure!(rows.iter().filter(|row| matches!(row, CtxRow::Native { id: super::OPEN_WITH_GROUP, depth: 0, .. })).count() == 1, "Expected exactly one Open with group");
-    ensure!(rows.iter().filter(|row| matches!(row, CtxRow::DesktopApp { .. })).count() == if expanded { 8 } else { 0 }, "Applications must stay collapsed and all eight must be reachable");
-    ensure!(!rows.iter().any(|row| matches!(row, CtxRow::Native { id: 100 | 101 | 102 | 103, depth: 0, .. })), "Native Open with escaped the group");
+    ensure!(
+        rows.iter()
+            .filter(|row| matches!(
+                row,
+                CtxRow::Native {
+                    id: super::OPEN_WITH_GROUP,
+                    depth: 0,
+                    ..
+                }
+            ))
+            .count()
+            == 1,
+        "Expected exactly one Open with group"
+    );
+    ensure!(
+        rows.iter()
+            .filter(|row| matches!(row, CtxRow::DesktopApp { .. }))
+            .count()
+            == if expanded { 8 } else { 0 },
+        "Applications must stay collapsed and all eight must be reachable"
+    );
+    ensure!(
+        !rows.iter().any(|row| matches!(
+            row,
+            CtxRow::Native {
+                id: 100 | 101 | 102 | 103,
+                depth: 0,
+                ..
+            }
+        )),
+        "Native Open with escaped the group"
+    );
     if expanded {
-        ensure!(rows.iter().any(|row| matches!(row, CtxRow::Native { id: 102, depth: 1, .. })), "Native application chooser disappeared");
+        ensure!(
+            rows.iter().any(|row| matches!(
+                row,
+                CtxRow::Native {
+                    id: 102,
+                    depth: 1,
+                    ..
+                }
+            )),
+            "Native application chooser disappeared"
+        );
     }
-    ensure!(app.ctx_menu_rows("Aplicación 8", "").iter().any(|row| matches!(row, CtxRow::DesktopApp { app, .. } if app.name == "Aplicación 8")), "Search lost the eighth app");
+    ensure!(
+        app.ctx_menu_rows("Aplicación 8", "")
+            .iter()
+            .any(|row| matches!(row, CtxRow::DesktopApp { app, .. } if app.name == "Aplicación 8")),
+        "Search lost the eighth app"
+    );
     Ok(())
 }
 
@@ -90,7 +143,7 @@ fn assert_query(
         "expected query {query:?}, got {:?}",
         menu.input.text
     );
-    ensure!(menu.focus.is_focused(window), "IMM search lost focus");
+    ensure!(menu.focus.is_focused(window), "DG search lost focus");
     ensure!(
         !app.state
             .active_tab_state()

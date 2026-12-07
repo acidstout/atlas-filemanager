@@ -8,11 +8,23 @@ use gpui::{Context, Window};
 use smol::Timer;
 
 use super::*;
-use atlas_core::fs::list::list_dir;
 use atlas_core::search::nucleo_pool::NucleoPool;
 use atlas_core::util::config::{load_profiles, load_session};
 use atlas_model::app_state::{AppState, BgResult};
 use atlas_model::tab::LoadState;
+
+/// Startup configuration and assets preloaded off the UI thread while DX11 initializes.
+pub(crate) struct PreloadedStartup {
+    pub(crate) settings: atlas_model::settings::Settings,
+    pub(crate) profiles: atlas_model::profiles::ProfileManager,
+    pub(crate) restored_tree: Option<atlas_model::layout_tree::Tree<atlas_model::pane::TabData>>,
+    pub(crate) ext_enabled: HashMap<String, bool>,
+    #[cfg(feature = "provider-host")]
+    pub(crate) cloud_remotes: Vec<atlas_core::cloud::CloudRemote>,
+    #[cfg(feature = "provider-host")]
+    pub(crate) network_shares: Vec<atlas_model::network_share::NetworkShare>,
+    pub(crate) liquid_glass: crate::app::liquid_glass::LiquidGlassCache,
+}
 
 impl App {
     pub fn new(
@@ -23,11 +35,63 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let profiles = load_profiles();
+        let preload_session = initial_paths.is_empty()
+            && std::env::var_os("ATLAS_TAB_TRANSFER_TOKEN").is_none();
+        let restored_tree = if preload_session { load_session() } else { None };
+        let ext_enabled = atlas_core::util::config::load_ext_enabled();
+        #[cfg(feature = "provider-host")]
+        let cloud_remotes = atlas_core::util::config::load_cloud_remotes();
+        #[cfg(feature = "provider-host")]
+        let network_shares = atlas_core::util::config::load_network_shares();
+        let liquid_glass =
+            crate::app::liquid_glass::LiquidGlassCache::start_prewarm(crate::ui_wake::wake);
+        Self::new_with_preloaded(
+            rt,
+            PreloadedStartup {
+                settings,
+                profiles,
+                restored_tree,
+                ext_enabled,
+                #[cfg(feature = "provider-host")]
+                cloud_remotes,
+                #[cfg(feature = "provider-host")]
+                network_shares,
+                liquid_glass,
+            },
+            startup_started,
+            initial_paths,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn new_with_preloaded(
+        rt: tokio::runtime::Handle,
+        preloaded: PreloadedStartup,
+        startup_started: std::time::Instant,
+        initial_paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let app_new_started = std::time::Instant::now();
+        let PreloadedStartup {
+            settings,
+            profiles,
+            restored_tree: preloaded_tree,
+            ext_enabled,
+            #[cfg(feature = "provider-host")]
+            cloud_remotes,
+            #[cfg(feature = "provider-host")]
+            network_shares,
+            liquid_glass,
+        } = preloaded;
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let rubber_escape_listener = cx.listener(|this, ev: &gpui::KeystrokeEvent, window, cx| {
-            if ev.keystroke.key == "escape" && (this.rubber.is_some() || this.pending_folder_click.is_some()) {
+            if ev.keystroke.key == "escape"
+                && (this.rubber.is_some() || this.pending_folder_click.is_some())
+            {
                 let pane = this.rubber.as_ref().and_then(|r| match r.target {
                     RubberTarget::Pane(pane) | RubberTarget::MillerColumn(pane, _) => Some(pane),
                     RubberTarget::Dropzone => None,
@@ -42,7 +106,6 @@ impl App {
             }
         });
         let rubber_escape_sub = cx.intercept_keystrokes(rubber_escape_listener);
-        let profiles = load_profiles();
         tracing::info!(
             total_ms = startup_started.elapsed().as_millis(),
             phase_ms = app_new_started.elapsed().as_millis(),
@@ -54,7 +117,9 @@ impl App {
         {
             let volume_tx = tx.clone();
             rt.spawn_blocking(move || {
-                let _ = volume_tx.send(BgResult::VolumeSnapshot(atlas_win_space::storage::mounted_volume_serials()));
+                let _ = volume_tx.send(BgResult::VolumeSnapshot(
+                    atlas_win_space::storage::mounted_volume_serials(),
+                ));
             });
         }
         let (drain_tx, rx) = flume::unbounded();
@@ -66,7 +131,8 @@ impl App {
         cx.observe_global::<gpui_component::ThemeRegistry>(|this, cx| {
             this.theme_dirty = true;
             cx.notify();
-        }).detach();
+        })
+        .detach();
         // Forward off the foreground executor: the retained ingress queues must
         // remain readable by the OLE modal-loop drag-hover drain as well.
         cx.background_executor()
@@ -106,7 +172,7 @@ impl App {
         #[cfg(not(windows))]
         let importing_tab = false;
         let restored_tree = if initial_paths.is_empty() && !importing_tab {
-            load_session()
+            preloaded_tree
         } else {
             None
         };
@@ -163,7 +229,9 @@ impl App {
         if let Some((token, tab)) = transferred_tab {
             if let Some(Tile::Pane(current)) = state.pane_tree.tiles.get_mut(state.focused_tile) {
                 *current = tab.tab.clone();
-                if let Some(show_hidden) = tab.view_filters.show_hidden { state.settings.show_hidden = show_hidden; }
+                if let Some(show_hidden) = tab.view_filters.show_hidden {
+                    state.settings.show_hidden = show_hidden;
+                }
                 initial_type_filters.insert(state.focused_tile, tab.view_filters.types.clone());
                 initial_size_filters.insert(state.focused_tile, tab.view_filters.sizes.clone());
                 if let Some(runtime) = state.tab_states.get_mut(&state.focused_tile) {
@@ -189,29 +257,49 @@ impl App {
         state.profiles.ensure_linux_section();
 
         // Resolve the startup icon theme from the active profile's saved selection
-        // (official per-profile store), falling back to VSCode auto-discovery.
-        let icon_theme = {
+        // (official per-profile store). VSCode auto-discovery scans directories
+        // and stats hundreds of SVGs, so run it off the UI thread after frame 1.
+        let (icon_theme, defer_vscode_icon_discovery) = {
             let icon_started = std::time::Instant::now();
             let map = state
                 .profiles
                 .active()
                 .scoped::<crate::app::profiles::IconSelection>();
-            let theme = if map.is_empty() {
-                crate::icon_theme::find_vscode_theme()
+            let result = if map.is_empty() {
+                (None, true)
             } else {
                 let paths = map
                     .into_iter()
                     .map(|(ext, path)| (ext, std::path::PathBuf::from(path)))
                     .collect();
-                crate::icon_theme::IconThemeIndex::from_mappings(paths)
+                (crate::icon_theme::IconThemeIndex::from_mappings(paths), false)
             };
             tracing::info!(
                 total_ms = startup_started.elapsed().as_millis(),
                 phase_ms = icon_started.elapsed().as_millis(),
                 "startup: icon theme"
             );
-            theme
+            result
         };
+        if defer_vscode_icon_discovery {
+            cx.spawn(async move |this, cx| {
+                let discovered = cx
+                    .background_executor()
+                    .spawn(async { crate::icon_theme::find_vscode_theme() })
+                    .await;
+                if let Some(theme) = discovered {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.icon_theme.is_none() {
+                            app.icon_theme = Some(theme);
+                            app.icon_cache.clear();
+                            app.relist_panes(|_| true);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
 
         // Spawn the SQLite tag-db worker. On a brand-new database it imports the tags
         // that previously lived only in profile config (global + per-profile).
@@ -309,16 +397,57 @@ impl App {
             let tx_clone = tx.clone();
             rt.spawn(async move {
                 let started = std::time::Instant::now();
+                let preview_tx = tx_clone.clone();
                 let listing = if is_branch {
-                    atlas_core::fs::list::list_branch_dir_with_preview(&path, show_hidden, sort_col, sort_dir, |_| {}).await
+                    atlas_core::fs::list::list_branch_dir_with_preview(
+                        &path,
+                        show_hidden,
+                        sort_col,
+                        sort_dir,
+                        move |entries| {
+                            let _ = preview_tx.send(BgResult::DirListPreview {
+                                tab: tile_id,
+                                op_id,
+                                entries,
+                            });
+                        },
+                    )
+                    .await
                 } else {
-                    list_dir(&path, show_hidden, sort_col, sort_dir, folder_order).await
+                    atlas_core::fs::list::list_dir_with_preview(
+                        &path,
+                        show_hidden,
+                        sort_col,
+                        sort_dir,
+                        folder_order,
+                        move |entries| {
+                            let _ = preview_tx.send(BgResult::DirListPreview {
+                                tab: tile_id,
+                                op_id,
+                                entries,
+                            });
+                        },
+                    )
+                    .await
                 };
                 match listing {
                     Ok(entries) => {
-                        let has_excluded_items = super::fs_sync::has_excluded_directory_items(&path, show_hidden, entries.is_empty()).await;
-                        let _ = tx_clone.send(BgResult::DirListExclusions { tab: tile_id, op_id, has_excluded_items });
-                        let _ = tx_clone.send(BgResult::DirListTiming { tab: tile_id, op_id, elapsed: started.elapsed() });
+                        let has_excluded_items = super::fs_sync::has_excluded_directory_items(
+                            &path,
+                            show_hidden,
+                            entries.is_empty(),
+                        )
+                        .await;
+                        let _ = tx_clone.send(BgResult::DirListExclusions {
+                            tab: tile_id,
+                            op_id,
+                            has_excluded_items,
+                        });
+                        let _ = tx_clone.send(BgResult::DirListTiming {
+                            tab: tile_id,
+                            op_id,
+                            elapsed: started.elapsed(),
+                        });
                         let _ = tx_clone.send(BgResult::DirListed {
                             tab: tile_id,
                             op_id,
@@ -386,109 +515,122 @@ impl App {
             (hwnd_raw, dnd)
         };
 
-        // Pre-warm the shell-menu STA worker so the first right-click is instant.
+        // Pre-warm the shell-menu STA worker AFTER the first frames settle so
+        // third-party Explorer shell extensions (Google Drive, 7-Zip, …) do not
+        // contend for the Windows loader lock during startup.
         #[cfg(windows)]
         let shell_menu = Some(crate::shell_menu::spawn());
         #[cfg(windows)]
         if let Some(handle) = &shell_menu {
-            handle.prewarm();
+            let prewarm_handle = handle.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                prewarm_handle.prewarm();
+            });
         }
 
-        // Extensions: seed bundled ones, load enabled overrides, build the registry.
-        let _ = atlas_core::ext::install::ensure_bundled(
-            "file-tools",
-            crate::app::ext::FILE_TOOLS_MANIFEST,
-        );
-        let _ = atlas_core::ext::install::ensure_asset(
-            "file-tools",
-            "icon.svg",
-            crate::app::ext::FILE_TOOLS_ICON,
-        );
-        let _ = atlas_core::ext::install::ensure_bundled(
-            "media-thumbs",
-            crate::app::ext::MEDIA_THUMBS_MANIFEST,
-        );
-        let _ = atlas_core::ext::install::ensure_asset(
-            "media-thumbs",
-            "icon.svg",
-            crate::app::ext::MEDIA_THUMBS_ICON,
-        );
-        let _ = atlas_core::ext::install::ensure_bundled(
-            "document-previews",
-            crate::app::ext::DOCUMENT_PREVIEWS_MANIFEST,
-        );
-        let _ = atlas_core::ext::install::ensure_asset(
-            "document-previews",
-            "icon.svg",
-            crate::app::ext::DOCUMENT_PREVIEWS_ICON,
-        );
-        let _ = atlas_core::ext::install::ensure_bundled(
-            "icon-manager",
-            crate::app::ext::ICON_MANAGER_MANIFEST,
-        );
-        let _ = atlas_core::ext::install::ensure_asset(
-            "icon-manager",
-            "icon.svg",
-            crate::app::ext::ICON_MANAGER_ICON,
-        );
-        let runtime_tools_src =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions/runtime-tools");
-        let _ = atlas_core::ext::install::ensure_bundled(
-            "conversion-pandoc",
-            crate::app::ext::CONVERSION_PANDOC_MANIFEST,
-        );
-        let _ = atlas_core::ext::install::ensure_bundled(
-            "conversion-opus",
-            crate::app::ext::CONVERSION_OPUS_MANIFEST,
-        );
-        let _ = atlas_core::ext::install::ensure_bundled_with_assets(
-            "runtime-tools",
-            crate::app::ext::RUNTIME_TOOLS_MANIFEST,
-            &runtime_tools_src,
-        );
-        let cloud_src =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions/cloud");
-        let _ = atlas_core::ext::install::ensure_bundled_with_assets(
-            "cloud",
-            crate::app::ext::CLOUD_MANIFEST,
-            &cloud_src,
-        );
-        let _ = atlas_core::ext::install::ensure_asset(
-            "cloud",
-            "icon.svg",
-            crate::app::ext::CLOUD_ICON,
-        );
-        state.ext.enabled = atlas_core::util::config::load_ext_enabled();
-        let ext_started = std::time::Instant::now();
-        let ext_registry = atlas_core::ext::Registry::load(&state.ext.enabled);
-        #[cfg(feature = "provider-host")]
-        if ext_registry.has_sidebar_section("cloud") {
-            state.profiles.ensure_cloud_section();
-        }
-        tracing::info!(
-            total_ms = startup_started.elapsed().as_millis(),
-            phase_ms = ext_started.elapsed().as_millis(),
-            "startup: extensions"
-        );
-
-        // Spawn the cloud worker (rclone sidecar is started lazily on first use)
-        // and restore previously-configured remotes for the sidebar.
+        // Extensions: move bundled seeding, retirement, and manifest/PATH scanning
+        // off the startup critical path so frame 1 paints without sync disk I/O.
+        state.ext.enabled = ext_enabled;
+        let ext_registry = atlas_core::ext::Registry::default();
         #[cfg(feature = "provider-host")]
         let cloud_tx = atlas_core::cloud::spawn(&rt, tx.clone());
         #[cfg(feature = "provider-host")]
         {
-            state.cloud.remotes = atlas_core::util::config::load_cloud_remotes();
-            // Auto-mount remotes the user flagged. Not added to `navigate_on_mount`,
-            // so they mount silently without hijacking the startup tab.
-            if ext_registry.is_enabled("cloud") {
-                for r in &state.cloud.remotes {
-                    if r.auto_mount && r.access == atlas_core::cloud::AccessKind::Mount {
-                        let _ =
-                            cloud_tx.send(atlas_core::cloud::CloudCmd::Mount { id: r.id.clone() });
-                    }
-                }
-            }
+            state.cloud.remotes = cloud_remotes;
+            state.cloud.network_shares = network_shares;
         }
+        {
+            let enabled_snapshot = state.ext.enabled.clone();
+            let ext_rt = rt.clone();
+            #[cfg(feature = "provider-host")]
+            let ext_cloud_tx = cloud_tx.clone();
+            cx.spawn(async move |this, cx| {
+                let loaded = ext_rt
+                    .spawn_blocking(move || {
+                        let retired = atlas_core::ext::install::retire_bundled();
+                        if !retired.is_empty() {
+                            tracing::info!("retired bundled extensions: {retired:?}");
+                        }
+                        let _ = atlas_core::ext::install::ensure_bundled(
+                            "media-thumbs",
+                            crate::app::ext::MEDIA_THUMBS_MANIFEST,
+                        );
+                        let _ = atlas_core::ext::install::ensure_asset(
+                            "media-thumbs",
+                            "icon.svg",
+                            crate::app::ext::MEDIA_THUMBS_ICON,
+                        );
+                        let _ = atlas_core::ext::install::ensure_bundled(
+                            "icon-manager",
+                            crate::app::ext::ICON_MANAGER_MANIFEST,
+                        );
+                        let _ = atlas_core::ext::install::ensure_asset(
+                            "icon-manager",
+                            "icon.svg",
+                            crate::app::ext::ICON_MANAGER_ICON,
+                        );
+                        let runtime_tools_src =
+                            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                                .join("../../extensions/runtime-tools");
+                        let _ = atlas_core::ext::install::ensure_bundled(
+                            "conversion-pandoc",
+                            crate::app::ext::CONVERSION_PANDOC_MANIFEST,
+                        );
+                        let _ = atlas_core::ext::install::ensure_bundled(
+                            "conversion-opus",
+                            crate::app::ext::CONVERSION_OPUS_MANIFEST,
+                        );
+                        let _ = atlas_core::ext::install::ensure_bundled_with_assets(
+                            "runtime-tools",
+                            crate::app::ext::RUNTIME_TOOLS_MANIFEST,
+                            &runtime_tools_src,
+                        );
+                        let cloud_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../extensions/cloud");
+                        let _ = atlas_core::ext::install::ensure_bundled_with_assets(
+                            "cloud",
+                            crate::app::ext::CLOUD_MANIFEST,
+                            &cloud_src,
+                        );
+                        let _ = atlas_core::ext::install::ensure_asset(
+                            "cloud",
+                            "icon.svg",
+                            crate::app::ext::CLOUD_ICON,
+                        );
+                        atlas_core::ext::Registry::load(&enabled_snapshot)
+                    })
+                    .await;
+                if let Ok(loaded) = loaded {
+                    let _ = this.update(cx, |app, cx| {
+                        app.ext_registry = loaded;
+                        #[cfg(feature = "provider-host")]
+                        {
+                            if app.ext_registry.has_sidebar_section("cloud") {
+                                app.state.profiles.ensure_cloud_section();
+                            }
+                            if app.ext_registry.is_enabled("cloud") {
+                                for r in &app.state.cloud.remotes {
+                                    if r.auto_mount
+                                        && r.access == atlas_core::cloud::AccessKind::Mount
+                                    {
+                                        let _ = ext_cloud_tx.send(
+                                            atlas_core::cloud::CloudCmd::Mount { id: r.id.clone() },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        tracing::info!(
+            total_ms = startup_started.elapsed().as_millis(),
+            "startup: extensions deferred"
+        );
 
         // Channels and input wake this task. Timers exist only for active
         // animations, queries, caret edges and toast deadlines.
@@ -512,6 +654,10 @@ impl App {
                 let alive = this
                     .update(cx, |app, cx| {
                         let mut dirty = app.drain_bg_results(cx);
+                        #[cfg(target_os = "linux")]
+                        {
+                            dirty |= app.flush_os_clipboard(cx);
+                        }
                         dirty |= app.tick_ctx_input_blink();
                         dirty |= app.tick_batch_blink(cx);
                         // Drive matching only until this query's snapshot is ready;
@@ -562,13 +708,23 @@ impl App {
 
         let nucleo = NucleoPool::new();
         let goto_warm_nucleo = NucleoPool::new();
-        atlas_core::fs::index::build_warm_navigation_index(goto_warm_nucleo.injector());
         let goto_root = state
             .active_tab_data()
             .and_then(|td| td.location.fs_dir().map(std::path::Path::to_path_buf))
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| std::path::PathBuf::from("/"));
-        atlas_core::fs::index::build_index(goto_root.clone(), nucleo.injector());
+        // Delay recursive Goto crawlers until after initial listing & paint settle
+        // so Rayon does not compete for NTFS/CPU during startup.
+        {
+            let warm_inj = goto_warm_nucleo.injector();
+            let root_inj = nucleo.injector();
+            let root_for_index = goto_root.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                atlas_core::fs::index::build_warm_navigation_index(warm_inj);
+                atlas_core::fs::index::build_index(root_for_index, root_inj);
+            });
+        }
         let watchers = state
             .all_pane_tile_ids()
             .into_iter()
@@ -585,10 +741,61 @@ impl App {
 
         // Ensure background search service is active (instant search daemon)
         if std::env::var_os("ATLAS_DISABLE_SEARCH_SERVICE").is_none() {
-            rt.spawn_blocking(atlas_core::search::ensure_service_started);
+            rt.spawn(async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let _ = tokio::task::spawn_blocking(atlas_core::search::ensure_service_started).await;
+            });
         }
 
-        // transfer_journal resume is WIP and not wired into atlas-core yet.
+        // Check Win+E / default-file-manager state and previous-session crash
+        // reports off the UI critical path (crash session scan runs on the
+        // crash-writer thread).
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let probe_rt = rt.clone();
+            cx.spawn(async move |this, cx| {
+                let enabled = probe_rt
+                    .spawn_blocking(|| {
+                        #[cfg(windows)]
+                        {
+                            atlas_win_space::integration::win_e_enabled().unwrap_or(false)
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            atlas_core::fs::default_file_manager::is_default()
+                        }
+                    })
+                    .await
+                    .unwrap_or(false);
+                let _ = this.update(cx, |app, _cx| {
+                    app.win_e_enabled = enabled;
+                });
+                #[cfg(windows)]
+                {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    if let Some(crash) = atlas_win_space::crash::previous_crash() {
+                        tracing::warn!(
+                            summary = ?crash.summary,
+                            reports = crash.reports.len(),
+                            "previous session crashed"
+                        );
+                        let _ = this.update(cx, |app, cx| {
+                            app.state
+                                .overlay
+                                .op_errors
+                                .push_back(atlas_model::overlay::Toast::new(
+                                    rust_i18n::t!("crash_previous_session").into_owned(),
+                                    atlas_model::overlay::ToastKind::Error,
+                                ));
+                            cx.notify();
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
 
         let thumbnail_cache_mb = state.settings.thumbnail_cache_mb;
         Self {
@@ -597,6 +804,11 @@ impl App {
             startup_started,
             startup_first_render_logged: false,
             close_after_tab_transfer: false,
+            #[cfg(target_os = "linux")]
+            is_wayland: cx.compositor_name() == "Wayland",
+            #[cfg(target_os = "linux")]
+            os_clipboard_ops: Vec::new(),
+            crash_report_sent: false,
             #[cfg(windows)]
             pending_tab_restore,
             tx,
@@ -645,7 +857,8 @@ impl App {
             // VSCode auto-discovery).
             icon_theme,
             icon_cache: HashMap::new(),
-            liquid_glass: crate::app::liquid_glass::LiquidGlassCache::new(),
+            liquid_glass,
+            light_surfaces: false,
             icon_tx,
             icon_rx,
             // Phase A: dock built lazily on first render from the restored pane_tree.
@@ -654,6 +867,8 @@ impl App {
             pane_tabs_cache: HashMap::new(),
             pane_tabs_fp: HashMap::new(),
             pane_tabs_bounds: HashMap::new(),
+            dock_flip_last_frame: false,
+            dock_settling: false,
             sidebar_panel: None,
             inspector_host: None,
             dock_host: None,
@@ -679,6 +894,7 @@ impl App {
 
             details_hover: None,
             miller_column_bounds: HashMap::new(),
+            miller_col_widths: HashMap::new(),
             dropzone_selection: Default::default(),
             dropzone_rects: Vec::new(),
             dropzone_bounds: None,
@@ -710,7 +926,8 @@ impl App {
             settings_input: None,
             theme_editor: None,
             theme_fork_error: None,
-            settings_section: 0,
+            accent_picker: None,
+            settings_ui: crate::ui::settings_palette::SettingsUi::default(),
             settings_font_families: None,
             rename_edit: None,
             batch_input_sub: None,
@@ -719,8 +936,12 @@ impl App {
             content_cancel: None,
             theme_dirty: true,
             theme_preview_before: None,
+            settings_theme_previewing: false,
+            view_preview_before: None,
+            icon_style_preview_before: None,
             sidebar_width_dirty: true,
             sidebar_render_width: None,
+            sidebar_visual_collapsed: false,
             sidebar_width_animating: false,
             #[cfg(windows)]
             hwnd: hwnd_opt,
@@ -736,7 +957,7 @@ impl App {
             converter: None,
             cleanup_panel: None,
             vault: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             vault_mount: None,
             ctx_menu: None,
             ctx_menu_seq: 0,
@@ -787,8 +1008,8 @@ impl App {
             batch_blink_visible: true,
             col_widths: details_prefs.widths,
             typed_selection: None,
-            #[cfg(windows)]
-            win_e_enabled: atlas_win_space::integration::win_e_enabled().unwrap_or(false),
+            #[cfg(any(windows, target_os = "linux"))]
+            win_e_enabled: false,
             preview_delay: Default::default(),
             details_column_order: details_prefs.order,
             col_resize: None,

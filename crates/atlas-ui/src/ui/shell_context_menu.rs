@@ -1,4 +1,4 @@
-//! Atlas–style right-click menu: a searchable overlay combining Atlas's own
+//! File Pilot–style right-click menu: a searchable overlay combining Atlas's own
 //! commands (top) with the native Windows shell context menu (Open with, Send to,
 //! 7-Zip, Properties, …) enumerated by the [`crate::shell_menu`] worker.
 //!
@@ -6,6 +6,7 @@
 //! Atlas rows dispatch the same boxed gpui actions the old `PopupMenu` used, so
 //! all existing wiring is reused. Native rows are invoked through the worker.
 
+use atlas_model::clamp::ClampLenient;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -13,8 +14,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use atlas_model::ext_model::CommandRef;
+use atlas_model::settings::ViewMode;
 
-use crate::ui::imm::{motion::RetainedSpring, ImmTextInputState};
+use crate::ui::dg::{motion::RetainedSpring, DgTextInputState};
 use gpui::{
     div, px, AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Pixels, Point, RenderImage, Styled, Window,
@@ -42,13 +44,25 @@ pub(crate) struct UiNativeItem {
 
 // Shell command ids are bounded; reserve one local id for the combined group.
 const OPEN_WITH_GROUP: u32 = u32::MAX;
+const VIEW_GROUP: u32 = u32::MAX - 1;
 
 fn native_open_with(item: &UiNativeItem) -> bool {
-    if item.verb.as_deref().is_some_and(|verb| verb.eq_ignore_ascii_case("openwith")) {
+    if item
+        .verb
+        .as_deref()
+        .is_some_and(|verb| verb.eq_ignore_ascii_case("openwith"))
+    {
         return true;
     }
-    let label = item.title.replace('&', "").trim().trim_end_matches(['.', '…']).to_lowercase();
-    ["open with", "abrir con"].iter().any(|prefix| label == *prefix || label.starts_with(&format!("{prefix} ")))
+    let label = item
+        .title
+        .replace('&', "")
+        .trim()
+        .trim_end_matches(['.', '…'])
+        .to_lowercase();
+    ["open with", "abrir con"]
+        .iter()
+        .any(|prefix| label == *prefix || label.starts_with(&format!("{prefix} ")))
 }
 
 #[derive(Clone)]
@@ -104,7 +118,7 @@ pub(crate) struct CtxMenuState {
     /// Monotonic id; stale `Built` events from a prior open are ignored.
     pub menu_id: u64,
     pub focus: FocusHandle,
-    pub input: ImmTextInputState,
+    pub input: DgTextInputState,
     pub scroll_top: f32,
     pub scroll_motion: RetainedSpring,
     pub input_bounds: Option<gpui::Bounds<Pixels>>,
@@ -149,6 +163,10 @@ pub(crate) struct CtxMenuState {
 #[derive(Clone, Copy, PartialEq)]
 enum AtlasCmd {
     DiskCleanup,
+    #[cfg(windows)]
+    EjectDrive,
+    #[cfg(windows)]
+    FormatDrive,
     ProtectFolder,
     UnlockFolder,
     Convert,
@@ -174,6 +192,10 @@ impl AtlasCmd {
     fn label(self) -> String {
         match self {
             Self::DiskCleanup => rust_i18n::t!("cleanup_open").to_string(),
+            #[cfg(windows)]
+            Self::EjectDrive => rust_i18n::t!("ctx_eject_drive").to_string(),
+            #[cfg(windows)]
+            Self::FormatDrive => rust_i18n::t!("ctx_format_drive").to_string(),
             Self::ProtectFolder => rust_i18n::t!("vault_context_protect").to_string(),
             Self::UnlockFolder => rust_i18n::t!("vault_context_unlock").to_string(),
             Self::Convert => rust_i18n::t!("convert_title").to_string(),
@@ -198,6 +220,10 @@ impl AtlasCmd {
     fn icon(self) -> Option<AtlasIcon> {
         match self {
             Self::DiskCleanup => Some(AtlasIcon::HardDrive),
+            #[cfg(windows)]
+            Self::EjectDrive => Some(AtlasIcon::Usb),
+            #[cfg(windows)]
+            Self::FormatDrive => Some(AtlasIcon::HardDrive),
             Self::ProtectFolder | Self::UnlockFolder => Some(AtlasIcon::Lock),
             Self::Convert => Some(AtlasIcon::ArrowClockwise),
             Self::Open => Some(AtlasIcon::Eye),
@@ -222,6 +248,10 @@ impl AtlasCmd {
     fn command_id(self) -> &'static str {
         match self {
             Self::DiskCleanup => "disk.cleanup",
+            #[cfg(windows)]
+            Self::EjectDrive => "drive.eject",
+            #[cfg(windows)]
+            Self::FormatDrive => "drive.format",
             Self::ProtectFolder => "vault.protect",
             Self::UnlockFolder => "vault.unlock",
             Self::Convert => "files.convert",
@@ -241,6 +271,94 @@ impl AtlasCmd {
             Self::NewFolder => "files.create-folder",
             Self::NewFile => "files.create-file",
             Self::OpenTerminal => "files.open-terminal",
+        }
+    }
+}
+
+/// Explorer-style "View" submenu entries on the background menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewPreset {
+    IconsXl,
+    IconsLarge,
+    IconsMedium,
+    IconsSmall,
+    List,
+    Details,
+    Tree,
+    Columns,
+}
+
+const VIEW_PRESETS: &[ViewPreset] = &[
+    ViewPreset::IconsXl,
+    ViewPreset::IconsLarge,
+    ViewPreset::IconsMedium,
+    ViewPreset::IconsSmall,
+    ViewPreset::List,
+    ViewPreset::Details,
+    ViewPreset::Tree,
+    ViewPreset::Columns,
+];
+
+impl ViewPreset {
+    fn label(self) -> String {
+        match self {
+            Self::IconsXl => rust_i18n::t!("view_icons_xl").to_string(),
+            Self::IconsLarge => rust_i18n::t!("view_icons_large").to_string(),
+            Self::IconsMedium => rust_i18n::t!("view_icons_medium").to_string(),
+            Self::IconsSmall => rust_i18n::t!("view_icons_small").to_string(),
+            Self::List => rust_i18n::t!("view_list").to_string(),
+            Self::Details => rust_i18n::t!("view_details").to_string(),
+            Self::Tree => rust_i18n::t!("view_tree").to_string(),
+            Self::Columns => rust_i18n::t!("view_columns").to_string(),
+        }
+    }
+    fn icon(self) -> AtlasIcon {
+        match self {
+            Self::IconsXl | Self::IconsLarge | Self::IconsMedium | Self::IconsSmall => {
+                AtlasIcon::Grid
+            }
+            Self::List => AtlasIcon::List,
+            Self::Details => AtlasIcon::Details,
+            Self::Tree => AtlasIcon::TreeStructure,
+            Self::Columns => AtlasIcon::Columns,
+        }
+    }
+    /// Grid thumbnail size; these land on the toolbar slider's 16px steps.
+    fn thumbnail_size(self) -> Option<f32> {
+        match self {
+            Self::IconsXl => Some(256.0),
+            Self::IconsLarge => Some(160.0),
+            Self::IconsMedium => Some(96.0),
+            Self::IconsSmall => Some(64.0),
+            _ => None,
+        }
+    }
+    fn view_mode(self) -> ViewMode {
+        match self {
+            Self::List => ViewMode::List,
+            Self::Details => ViewMode::Details,
+            Self::Tree => ViewMode::Tree,
+            Self::Columns => ViewMode::Miller,
+            _ => ViewMode::Grid,
+        }
+    }
+    /// The preset that best describes a pane's current view.
+    fn current(mode: &ViewMode, thumbnail_size: f32) -> Self {
+        match mode {
+            ViewMode::List => Self::List,
+            ViewMode::Details => Self::Details,
+            ViewMode::Tree => Self::Tree,
+            ViewMode::Miller => Self::Columns,
+            ViewMode::Grid => VIEW_PRESETS
+                .iter()
+                .copied()
+                .filter_map(|preset| {
+                    preset
+                        .thumbnail_size()
+                        .map(|size| (preset, (size - thumbnail_size).abs()))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(Self::IconsMedium, |(preset, _)| preset),
         }
     }
 }
@@ -308,6 +426,11 @@ enum CtxRow {
         app: atlas_core::fs::desktop_apps::DesktopApp,
         depth: u8,
     },
+    View {
+        preset: ViewPreset,
+        active: bool,
+        depth: u8,
+    },
 }
 
 impl CtxRow {
@@ -318,6 +441,7 @@ impl CtxRow {
                 | CtxRow::Ext { .. }
                 | CtxRow::Native { .. }
                 | CtxRow::DesktopApp { .. }
+                | CtxRow::View { .. }
         )
     }
 }
@@ -348,13 +472,17 @@ impl App {
         // Physical screen pixels for the eventual native invoke.
         let screen_pt = cursor_screen_pos();
 
-        // Same-parent grouping: the native shell menu needs one parent folder.
-        // If the selection spans parents we still show Atlas items (native empty).
+        // Same-parent grouping: the native shell menu needs one parent folder,
+        // except a single Windows drive root (e.g. `E:\`) which binds via
+        // `SHBindToParent` (`This PC`) in the shell-menu worker.
         let same_parent = paths
             .first()
             .and_then(|p| p.parent())
             .map(|p0| paths.iter().all(|p| p.parent() == Some(p0)))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || (cfg!(windows)
+                && paths.len() == 1
+                && atlas_core::cleanup::is_drive_root(&paths[0]));
 
         let is_recycle_bin = self
             .state
@@ -365,7 +493,10 @@ impl App {
         let loading = {
             // Skip the native shell Build for RecycleBin items: the $R paths are not
             // valid shell namespace objects and the native menu would duplicate Restore.
-            if same_parent && !is_recycle_bin && !paths.iter().any(|p| atlas_core::vault::is_private_path(p)) {
+            if same_parent
+                && !is_recycle_bin
+                && !paths.iter().any(|p| atlas_core::vault::is_private_path(p))
+            {
                 if let Some(handle) = &self.shell_menu {
                     handle.send(crate::shell_menu::ShellMenuRequest::Build {
                         id: menu_id,
@@ -386,7 +517,11 @@ impl App {
         };
 
         #[cfg(windows)]
-        let cache_key = if loading { native_cache_key(&paths, false) } else { None };
+        let cache_key = if loading {
+            native_cache_key(&paths, false)
+        } else {
+            None
+        };
         #[cfg(not(windows))]
         let cache_key: Option<String> = None;
         #[cfg(windows)]
@@ -414,7 +549,10 @@ impl App {
         } else {
             self.ext_registry.context_commands_for(&selection)
         };
-        let desktop_apps = if paths.is_empty() || is_recycle_bin || paths.iter().any(|p| atlas_core::vault::is_private_path(p)) {
+        let desktop_apps = if paths.is_empty()
+            || is_recycle_bin
+            || paths.iter().any(|p| atlas_core::vault::is_private_path(p))
+        {
             Vec::new()
         } else {
             paths
@@ -428,7 +566,7 @@ impl App {
         self.ctx_menu = Some(CtxMenuState {
             menu_id,
             focus,
-            input: ImmTextInputState::new(""),
+            input: DgTextInputState::new(""),
             scroll_top: 0.0,
             scroll_motion: RetainedSpring::new(0.0, Instant::now()),
             input_bounds: None,
@@ -511,15 +649,16 @@ impl App {
                                     && i.title == title
                             });
                             match hit {
-                                Some(item) => handle.send(
-                                    crate::shell_menu::ShellMenuRequest::Invoke {
+                                Some(item) => {
+                                    handle.send(crate::shell_menu::ShellMenuRequest::Invoke {
                                         id,
                                         item_id: item.id,
                                         screen_pt,
-                                    },
-                                ),
-                                None => handle
-                                    .send(crate::shell_menu::ShellMenuRequest::Dismiss { id }),
+                                    })
+                                }
+                                None => {
+                                    handle.send(crate::shell_menu::ShellMenuRequest::Dismiss { id })
+                                }
                             }
                         }
                         continue;
@@ -546,27 +685,41 @@ impl App {
                         // Command ids changed: carry expanded submenus over by title.
                         let mut reopen = Vec::new();
                         let open_with_expanded = m.expanded.contains(&OPEN_WITH_GROUP);
+                        let view_expanded = m.expanded.contains(&VIEW_GROUP);
                         if m.stale {
                             expanded_titles(&m.native, &m.expanded, &mut reopen);
                             m.expanded.clear();
                         }
                         m.native = ui;
-                        if open_with_expanded { m.expanded.insert(OPEN_WITH_GROUP); }
+                        if open_with_expanded {
+                            m.expanded.insert(OPEN_WITH_GROUP);
+                        }
+                        if view_expanded {
+                            m.expanded.insert(VIEW_GROUP);
+                        }
                         m.loading = false;
                         m.stale = false;
                         if open_with_expanded {
-                            for item in m.native.iter().filter(|item| native_open_with(item) && submenu_children_missing(std::slice::from_ref(item), item.id)) {
-                                handle.send(crate::shell_menu::ShellMenuRequest::ExpandSubmenu { id: m.menu_id, item_id: item.id });
+                            for item in m.native.iter().filter(|item| {
+                                native_open_with(item)
+                                    && submenu_children_missing(std::slice::from_ref(item), item.id)
+                            }) {
+                                handle.send(crate::shell_menu::ShellMenuRequest::ExpandSubmenu {
+                                    id: m.menu_id,
+                                    item_id: item.id,
+                                });
                             }
                         }
                         for title in reopen {
                             if let Some(sub) = submenu_id_by_title(&m.native, &title) {
                                 m.expanded.insert(sub);
                                 if submenu_children_missing(&m.native, sub) {
-                                    handle.send(crate::shell_menu::ShellMenuRequest::ExpandSubmenu {
-                                        id: m.menu_id,
-                                        item_id: sub,
-                                    });
+                                    handle.send(
+                                        crate::shell_menu::ShellMenuRequest::ExpandSubmenu {
+                                            id: m.menu_id,
+                                            item_id: sub,
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -640,46 +793,141 @@ impl App {
             ATLAS_ITEMS_RECYCLE
         } else {
             ATLAS_ITEMS
-        }.to_vec();
-        let drive_root = cfg!(windows)
-            && !state.background
+        }
+        .to_vec();
+        let volume_root = !state.background
             && state.paths.len() == 1
             && atlas_core::cleanup::is_drive_root(&state.paths[0]);
+        // A Windows drive gets a drive menu; a Linux mount point is also an
+        // ordinary folder, so it keeps the folder actions and gains Disk cleanup.
+        let drive_root = cfg!(windows) && volume_root;
         if drive_root {
-            atlas_items = vec![
+            let mut items = vec![
                 (AtlasCmd::Open, false),
-                (AtlasCmd::DiskCleanup, true),
-                (AtlasCmd::Properties, false),
+                (AtlasCmd::Paste, true),
+                (AtlasCmd::DiskCleanup, false),
             ];
+            #[cfg(windows)]
+            {
+                let caps = atlas_win_space::drive_ops::drive_capabilities(&state.paths[0]);
+                if caps.can_eject {
+                    items.push((AtlasCmd::EjectDrive, false));
+                }
+                if caps.can_format {
+                    items.push((AtlasCmd::FormatDrive, true));
+                } else if let Some(last) = items.last_mut() {
+                    last.1 = true;
+                }
+            }
+            items.push((AtlasCmd::Properties, false));
+            atlas_items = items;
         }
         if !state.background && !is_recycle_bin && !drive_root {
-            if state.paths.iter().any(|p| atlas_core::vault::is_private_path(p)) {
+            let single_dir = state.paths.len() == 1 && state.paths[0].is_dir();
+            if !single_dir {
+                atlas_items.retain(|(cmd, _)| {
+                    !matches!(cmd, AtlasCmd::Paste) && {
+                        #[cfg(windows)]
+                        {
+                            !matches!(cmd, AtlasCmd::PasteShortcut)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            true
+                        }
+                    }
+                });
+            }
+            if state
+                .paths
+                .iter()
+                .any(|p| atlas_core::vault::is_private_path(p))
+            {
                 atlas_items = vec![(AtlasCmd::UnlockFolder, false)];
-            } else if state.paths.len() == 1 && state.paths[0].is_dir()
-                && self.state.active_tab_data().is_some_and(|t| !t.location.is_archive()) {
+            } else if single_dir
+                && self
+                    .state
+                    .active_tab_data()
+                    .is_some_and(|t| !t.location.is_archive())
+            {
                 atlas_items.insert(2, (AtlasCmd::ProtectFolder, false));
             }
         }
+        if volume_root && !drive_root {
+            atlas_items.push((AtlasCmd::DiskCleanup, false));
+        }
+
+        let current_view = self
+            .state
+            .active_tab_data()
+            .map_or(ViewPreset::Details, |tab| {
+                ViewPreset::current(&tab.view_mode, tab.thumbnail_size)
+            });
 
         let q = query.trim();
         let rows = if q.is_empty() {
             // Tree mode: Atlas section, separator, native tree (loading skeleton).
             let mut rows = Vec::new();
+            if state.background {
+                let expanded = state.expanded.contains(&VIEW_GROUP);
+                rows.push(CtxRow::Native {
+                    id: VIEW_GROUP,
+                    title: rust_i18n::t!("ctx_view").to_string(),
+                    icon: None,
+                    depth: 0,
+                    submenu: true,
+                    expanded,
+                    disabled: false,
+                    is_default: false,
+                });
+                if expanded {
+                    for preset in VIEW_PRESETS {
+                        rows.push(CtxRow::View {
+                            preset: *preset,
+                            active: *preset == current_view,
+                            depth: 1,
+                        });
+                    }
+                }
+                rows.push(CtxRow::Separator);
+            }
             for (cmd, sep_after) in &atlas_items {
                 rows.push(CtxRow::Atlas { cmd: *cmd });
-                if *cmd == AtlasCmd::Open && (!state.desktop_apps.is_empty() || state.native.iter().any(native_open_with)) {
+                if *cmd == AtlasCmd::Open
+                    && (!state.desktop_apps.is_empty() || state.native.iter().any(native_open_with))
+                {
                     let expanded = state.expanded.contains(&OPEN_WITH_GROUP);
-                    rows.push(CtxRow::Native { id: OPEN_WITH_GROUP, title: rust_i18n::t!("open_with").to_string(), icon: None,
-                        depth: 0, submenu: true, expanded, disabled: false, is_default: false });
+                    rows.push(CtxRow::Native {
+                        id: OPEN_WITH_GROUP,
+                        title: rust_i18n::t!("open_with").to_string(),
+                        icon: None,
+                        depth: 0,
+                        submenu: true,
+                        expanded,
+                        disabled: false,
+                        is_default: false,
+                    });
                     if expanded {
                         for app in &state.desktop_apps {
-                            rows.push(CtxRow::DesktopApp { app: app.clone(), depth: 1 });
+                            rows.push(CtxRow::DesktopApp {
+                                app: app.clone(),
+                                depth: 1,
+                            });
                         }
                         for native in state.native.iter().filter(|item| native_open_with(item)) {
                             match &native.kind {
-                                UiItemKind::Submenu { children: Some(children) } => push_native_tree(children, 1, &state.expanded, &mut rows),
-                                UiItemKind::Submenu { children: None } => rows.push(CtxRow::Loading),
-                                _ => push_native_tree(std::slice::from_ref(native), 1, &state.expanded, &mut rows),
+                                UiItemKind::Submenu {
+                                    children: Some(children),
+                                } => push_native_tree(children, 1, &state.expanded, &mut rows),
+                                UiItemKind::Submenu { children: None } => {
+                                    rows.push(CtxRow::Loading)
+                                }
+                                _ => push_native_tree(
+                                    std::slice::from_ref(native),
+                                    1,
+                                    &state.expanded,
+                                    &mut rows,
+                                ),
                             }
                         }
                     }
@@ -701,7 +949,12 @@ impl App {
             if !state.native.is_empty() || state.loading {
                 rows.push(CtxRow::Separator);
             }
-            let native: Vec<_> = state.native.iter().filter(|item| state.background || !native_open_with(item)).cloned().collect();
+            let native: Vec<_> = state
+                .native
+                .iter()
+                .filter(|item| state.background || !native_open_with(item))
+                .cloned()
+                .collect();
             push_native_tree(&native, 0, &state.expanded, &mut rows);
             if state.loading {
                 rows.push(CtxRow::Loading);
@@ -717,9 +970,22 @@ impl App {
                 cand_titles.push(cmd.label().to_string());
                 cands.push(CtxRow::Atlas { cmd: *cmd });
             }
+            if state.background {
+                for preset in VIEW_PRESETS {
+                    cand_titles.push(format!("{} {}", rust_i18n::t!("ctx_view"), preset.label()));
+                    cands.push(CtxRow::View {
+                        preset: *preset,
+                        active: *preset == current_view,
+                        depth: 0,
+                    });
+                }
+            }
             for app in &state.desktop_apps {
                 cand_titles.push(format!("{} {}", rust_i18n::t!("open_with"), app.name));
-                cands.push(CtxRow::DesktopApp { app: app.clone(), depth: 0 });
+                cands.push(CtxRow::DesktopApp {
+                    app: app.clone(),
+                    depth: 0,
+                });
             }
             for cmd in &state.ext_cmds {
                 cand_titles.push(cmd.command.title.clone());
@@ -812,7 +1078,7 @@ impl App {
 
         let view = cx.entity();
 
-        // Logical rows remain the command authority; IMM only receives ink and ids.
+        // Logical rows remain the command authority; DG only receives ink and ids.
         let selected_child_idx = rows
             .iter()
             .enumerate()
@@ -821,7 +1087,7 @@ impl App {
             .map(|(index, _)| index);
         let mut ink = Vec::with_capacity(rows.len());
         for row in &rows {
-            use crate::ui::imm::menu::{MenuIcon, MenuRow, MenuRowKind};
+            use crate::ui::dg::menu::{MenuIcon, MenuRow, MenuRowKind};
             let mut item = MenuRow {
                 kind: MenuRowKind::Item,
                 label: "".into(),
@@ -874,6 +1140,8 @@ impl App {
                     item.label = title.clone().into();
                     item.icon = if *id == OPEN_WITH_GROUP {
                         Some(MenuIcon::Theme(AtlasIcon::Grid))
+                    } else if *id == VIEW_GROUP {
+                        Some(MenuIcon::Theme(AtlasIcon::Eye))
                     } else {
                         icon.clone().map(MenuIcon::Image)
                     };
@@ -883,8 +1151,31 @@ impl App {
                     item.disabled = *disabled;
                     item.emphasized = *is_default;
                 }
+                CtxRow::View {
+                    preset,
+                    active,
+                    depth,
+                } => {
+                    item.label = if *depth == 0 {
+                        format!("{} {}", rust_i18n::t!("ctx_view"), preset.label())
+                    } else {
+                        preset.label()
+                    }
+                    .into();
+                    item.icon = Some(MenuIcon::Theme(preset.icon()));
+                    item.depth = *depth;
+                    item.emphasized = *active;
+                    if *active {
+                        item.shortcut = Some("\u{2713}".into());
+                    }
+                }
                 CtxRow::DesktopApp { app, depth } => {
-                    item.label = if *depth == 0 { format!("{} {}", rust_i18n::t!("open_with"), app.name) } else { app.name.clone() }.into();
+                    item.label = if *depth == 0 {
+                        format!("{} {}", rust_i18n::t!("open_with"), app.name)
+                    } else {
+                        app.name.clone()
+                    }
+                    .into();
                     item.depth = *depth;
                     item.icon = Some(MenuIcon::Theme(AtlasIcon::Eye));
                 }
@@ -903,7 +1194,7 @@ impl App {
                 let row_bottom = row_top + ink[index].height(zoom);
                 let scroll_top = self.ctx_menu.as_ref().map_or(0.0, |menu| menu.scroll_top);
                 let viewport = (list_h - zoom).max(1.0);
-                let next = crate::ui::imm::menu::visible_scroll_top(
+                let next = crate::ui::dg::menu::visible_scroll_top(
                     scroll_top, viewport, row_top, row_bottom,
                 );
                 if let Some(menu) = self.ctx_menu.as_mut() {
@@ -975,10 +1266,10 @@ impl App {
                 });
             },
         );
-        let canvas = crate::ui::imm::menu::MenuCanvas::new(
+        let canvas = crate::ui::dg::menu::MenuCanvas::new(
             ink,
             selected_child_idx,
-            crate::ui::imm::menu::MenuColors {
+            crate::ui::dg::menu::MenuColors {
                 foreground: fg,
                 muted,
                 border,
@@ -997,7 +1288,7 @@ impl App {
         let viewport_h = (list_h - zoom).max(0.0);
         menu.scroll_top = menu
             .scroll_top
-            .clamp(0.0, (content_h - viewport_h).max(0.0));
+            .clamp_lenient(0.0, (content_h - viewport_h).max(0.0));
         let instant = self.state.settings.disable_animations
             || self.state.settings.scroll_smoothness <= 0.0
             || menu.scroll_drag.is_some();
@@ -1012,12 +1303,12 @@ impl App {
             Instant::now(),
             scroll_config,
         );
-        let scroll = scroll.clamp(0.0, (content_h - viewport_h).max(0.0));
+        let scroll = scroll.clamp_lenient(0.0, (content_h - viewport_h).max(0.0));
         if scrolling {
             window.request_animation_frame();
         }
         let focus = menu.focus.clone();
-        let panel = crate::ui::imm::menu_panel::MenuPanel {
+        let panel = crate::ui::dg::menu_panel::MenuPanel {
             app: view.downgrade(),
             menu_id,
             focus: focus.clone(),
@@ -1026,7 +1317,7 @@ impl App {
             scroll,
             content_h,
             height: est_h,
-            colors: crate::ui::imm::menu_panel::PanelColors {
+            colors: crate::ui::dg::menu_panel::PanelColors {
                 background: bg,
                 foreground: fg,
                 muted,
@@ -1034,10 +1325,10 @@ impl App {
                 accent,
                 radius: if bg.alpha < 1.0 { 10.0 * zoom } else { radius },
             },
-            rows: crate::ui::imm::menu_panel::MenuPanel::rows(canvas),
+            rows: crate::ui::dg::menu_panel::MenuPanel::rows(canvas),
         };
         // Only generic GPUI boxes remain: anchoring/focus and the fullscreen scrim.
-        // All visible components, search editing and scrolling belong to IMM.
+        // All visible components, search editing and scrolling belong to DG.
         let v = view.clone();
         gpui::deferred(
             div()
@@ -1196,8 +1487,20 @@ impl App {
     }
 
     fn ctx_expand_selected(&mut self, rows: &[CtxRow], selectable: &[usize], expand: bool) {
-        let local_group = self.ctx_menu.as_ref().and_then(|m| selectable.get(m.selected))
-            .and_then(|&index| rows.get(index)).is_some_and(|row| matches!(row, CtxRow::Native { id: OPEN_WITH_GROUP, .. }));
+        let local_group = self
+            .ctx_menu
+            .as_ref()
+            .and_then(|m| selectable.get(m.selected))
+            .and_then(|&index| rows.get(index))
+            .is_some_and(|row| {
+                matches!(
+                    row,
+                    CtxRow::Native {
+                        id: OPEN_WITH_GROUP,
+                        ..
+                    }
+                )
+            });
         if local_group {
             self.set_open_with_expanded(expand);
             return;
@@ -1262,8 +1565,19 @@ impl App {
                 let app = app.clone();
                 self.run_ctx_desktop_app(&app, cx);
             }
+            CtxRow::View { preset, .. } => self.run_ctx_view(*preset, cx),
             _ => {}
         }
+    }
+
+    fn run_ctx_view(&mut self, preset: ViewPreset, cx: &mut Context<Self>) {
+        self.close_ctx_menu(cx);
+        let pane = self.state.focused_tile;
+        match preset.thumbnail_size() {
+            Some(size) => self.set_pane_grid_thumbnail_size(pane, size),
+            None => self.set_pane_view_mode(pane, preset.view_mode()),
+        };
+        cx.notify();
     }
 
     pub(crate) fn run_ctx_desktop_app(
@@ -1288,14 +1602,37 @@ impl App {
     }
 
     #[cfg(feature = "ui-lab")]
-    pub(crate) fn diagnostic_cleanup_menu(&mut self, path: PathBuf, activate: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.open_ctx_menu(vec![path],gpui::point(gpui::px(400.),gpui::px(180.)),window,cx);
-        let available=self.ctx_menu_rows("","").iter().any(|row|matches!(row,CtxRow::Atlas {cmd:AtlasCmd::DiskCleanup}));
+    pub(crate) fn diagnostic_cleanup_menu(
+        &mut self,
+        path: PathBuf,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_ctx_menu(
+            vec![path],
+            gpui::point(gpui::px(400.), gpui::px(180.)),
+            window,
+            cx,
+        );
+        let available = self.ctx_menu_rows("", "").iter().any(|row| {
+            matches!(
+                row,
+                CtxRow::Atlas {
+                    cmd: AtlasCmd::DiskCleanup
+                }
+            )
+        });
         if available && activate {
-            let paths=self.ctx_menu.as_ref().map(|m|m.paths.clone());
-            self.run_ctx_atlas(AtlasCmd::DiskCleanup,window,cx);
-            assert!(self.cleanup_panel.is_some(),"Cleanup menu command did not open the panel: {paths:?}");
-        }else{self.close_ctx_menu(cx);}
+            let paths = self.ctx_menu.as_ref().map(|m| m.paths.clone());
+            self.run_ctx_atlas(AtlasCmd::DiskCleanup, window, cx);
+            assert!(
+                self.cleanup_panel.is_some(),
+                "Cleanup menu command did not open the panel: {paths:?}"
+            );
+        } else {
+            self.close_ctx_menu(cx);
+        }
         available
     }
 
@@ -1321,13 +1658,69 @@ impl App {
                     self.open_disk_cleanup(path.clone(), cx);
                 }
             }
+            #[cfg(windows)]
+            AtlasCmd::EjectDrive => {
+                if let [path] = menu_paths.as_slice() {
+                    let drive_path = path.clone();
+                    let drive_label = drive_path.display().to_string();
+                    // Navigate any tabs currently inside this drive away so Atlas
+                    // closes its ReadDirectoryChangesW handles before locking/dismounting.
+                    let fallback_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from(r"C:\"));
+                    let tabs_on_drive: Vec<_> = self
+                        .state
+                        .all_pane_tile_ids()
+                        .into_iter()
+                        .filter(|&tile| {
+                            self.tab_data_for(tile)
+                                .and_then(|t| t.location.fs_dir())
+                                .is_some_and(|p| p.starts_with(&drive_path))
+                        })
+                        .collect();
+                    for tile in tabs_on_drive {
+                        self.navigate(tile, fallback_dir.clone());
+                    }
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                atlas_win_space::drive_ops::eject_drive(&drive_path)
+                            })
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            match res {
+                                Ok(()) => {
+                                    atlas_core::fs::mounts::warm_drives(crate::ui_wake::wake);
+                                    app.toast_info(
+                                        rust_i18n::t!("toast_drive_ejected", drive = drive_label)
+                                            .into_owned(),
+                                    );
+                                }
+                                Err(err) => app.toast_error(err),
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            #[cfg(windows)]
+            AtlasCmd::FormatDrive => {
+                if let [path] = menu_paths.as_slice() {
+                    let owner = self.hwnd.unwrap_or(0);
+                    if let Err(err) = atlas_win_space::drive_ops::format_drive(owner, path) {
+                        self.toast_error(err);
+                    }
+                }
+            }
             AtlasCmd::ProtectFolder => {
                 if let [path] = menu_paths.as_slice() {
                     self.request_vault(path.clone(), crate::app::vault::Phase::Create);
                 }
             }
             AtlasCmd::UnlockFolder => {
-                if let Some(path) = menu_paths.first() { self.try_open_vault(path); }
+                if let Some(path) = menu_paths.first() {
+                    self.try_open_vault(path);
+                }
             }
             AtlasCmd::Convert => {
                 if !is_archive {
@@ -1336,11 +1729,12 @@ impl App {
                     if let Some(anchor) = menu_anchor {
                         self.anchor_converter(anchor);
                     }
+                } else {
+                    self.toast_error(rust_i18n::t!("convert_local_only").into_owned());
                 }
-                else { self.toast_error(rust_i18n::t!("convert_local_only").into_owned()); }
             }
             AtlasCmd::Open => match menu_paths.as_slice() {
-                [path] if cfg!(windows) && atlas_core::cleanup::is_drive_root(path) => {
+                [path] if atlas_core::cleanup::is_drive_root(path) => {
                     self.navigate(self.state.focused_tile, path.clone());
                 }
                 _ => self.open_cursor(),
@@ -1375,16 +1769,30 @@ impl App {
                 }
             }
             AtlasCmd::Paste => {
-                if let Some(dest) = self
-                    .state
-                    .active_tab_data()
-                    .and_then(|t| t.location.fs_dir().map(|p| p.to_path_buf()))
-                {
+                let dest = match menu_paths.as_slice() {
+                    [single] if single.is_dir() => Some(single.clone()),
+                    _ => self
+                        .state
+                        .active_tab_data()
+                        .and_then(|t| t.location.fs_dir().map(|p| p.to_path_buf())),
+                };
+                if let Some(dest) = dest {
                     self.process_actions(vec![Action::Paste { dest }]);
                 }
             }
             #[cfg(windows)]
-            AtlasCmd::PasteShortcut => self.paste_shortcuts_focused(),
+            AtlasCmd::PasteShortcut => {
+                let dest = match menu_paths.as_slice() {
+                    [single] if single.is_dir() => Some(single.clone()),
+                    _ => self
+                        .state
+                        .active_tab_data()
+                        .and_then(|t| t.location.fs_dir().map(|p| p.to_path_buf())),
+                };
+                if let Some(dest) = dest {
+                    self.paste_shortcuts_to(dest);
+                }
+            }
             AtlasCmd::Trash | AtlasCmd::DeletePerm => {
                 if is_archive {
                     self.toast_error(rust_i18n::t!("root_delete_archive_error").into());
@@ -1492,7 +1900,11 @@ impl App {
         };
 
         #[cfg(windows)]
-        let cache_key = if loading { native_cache_key(&[], true) } else { None };
+        let cache_key = if loading {
+            native_cache_key(&[], true)
+        } else {
+            None
+        };
         #[cfg(not(windows))]
         let cache_key: Option<String> = None;
         #[cfg(windows)]
@@ -1511,7 +1923,7 @@ impl App {
         self.ctx_menu = Some(CtxMenuState {
             menu_id,
             focus,
-            input: ImmTextInputState::new(""),
+            input: DgTextInputState::new(""),
             scroll_top: 0.0,
             scroll_motion: RetainedSpring::new(0.0, Instant::now()),
             input_bounds: None,
@@ -1548,8 +1960,21 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         if id == OPEN_WITH_GROUP {
-            let expanded = self.ctx_menu.as_ref().is_some_and(|menu| menu.expanded.contains(&OPEN_WITH_GROUP));
+            let expanded = self
+                .ctx_menu
+                .as_ref()
+                .is_some_and(|menu| menu.expanded.contains(&OPEN_WITH_GROUP));
             self.set_open_with_expanded(!expanded);
+            cx.notify();
+            return;
+        }
+        if id == VIEW_GROUP {
+            if let Some(menu) = self.ctx_menu.as_mut() {
+                if !menu.expanded.remove(&VIEW_GROUP) {
+                    menu.expanded.insert(VIEW_GROUP);
+                }
+                menu.scroll_to_selected = true;
+            }
             cx.notify();
             return;
         }
@@ -1571,7 +1996,12 @@ impl App {
                 let (need, menu_id) = self
                     .ctx_menu
                     .as_ref()
-                    .map(|m| (!m.stale && submenu_children_missing(&m.native, id), m.menu_id))
+                    .map(|m| {
+                        (
+                            !m.stale && submenu_children_missing(&m.native, id),
+                            m.menu_id,
+                        )
+                    })
                     .unwrap_or((false, 0));
                 if need {
                     if let Some(handle) = &self.shell_menu {
@@ -1618,15 +2048,26 @@ impl App {
     }
 
     fn set_open_with_expanded(&mut self, expanded: bool) {
-        let Some(menu) = &mut self.ctx_menu else { return; };
-        if expanded { menu.expanded.insert(OPEN_WITH_GROUP); }
-        else { menu.expanded.remove(&OPEN_WITH_GROUP); }
+        let Some(menu) = &mut self.ctx_menu else {
+            return;
+        };
+        if expanded {
+            menu.expanded.insert(OPEN_WITH_GROUP);
+        } else {
+            menu.expanded.remove(&OPEN_WITH_GROUP);
+        }
         menu.scroll_to_selected = true;
         #[cfg(windows)]
         if expanded && !menu.stale {
             if let Some(handle) = &self.shell_menu {
-                for item in menu.native.iter().filter(|item| native_open_with(item) && submenu_children_missing(std::slice::from_ref(item), item.id)) {
-                    handle.send(crate::shell_menu::ShellMenuRequest::ExpandSubmenu { id: menu.menu_id, item_id: item.id });
+                for item in menu.native.iter().filter(|item| {
+                    native_open_with(item)
+                        && submenu_children_missing(std::slice::from_ref(item), item.id)
+                }) {
+                    handle.send(crate::shell_menu::ShellMenuRequest::ExpandSubmenu {
+                        id: menu.menu_id,
+                        item_id: item.id,
+                    });
                 }
             }
         }
@@ -1658,87 +2099,113 @@ fn ctx_row_height(row: &CtxRow) -> f32 {
         | CtxRow::Atlas { .. }
         | CtxRow::Ext { .. }
         | CtxRow::Native { .. }
-        | CtxRow::DesktopApp { .. } => 30.0,
+        | CtxRow::DesktopApp { .. }
+        | CtxRow::View { .. } => 30.0,
     }
 }
 
-/// Open the native shell Properties dialog for `path`.
-/// On Windows uses `ShellExecuteExW` with the "properties" verb and
-/// `SEE_MASK_INVOKEIDLIST` so the dialog works for any file system object.
-/// No-op on non-Windows.
-#[allow(unsafe_code)]
-pub(crate) fn show_properties(path: &std::path::Path) {
-    #[cfg(windows)]
-    {
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::Shell::{
-            ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-
-        let verb: Vec<u16> = "properties\0".encode_utf16().collect();
-        let file: Vec<u16> = path
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_INVOKEIDLIST,
-            hwnd: HWND::default(),
-            lpVerb: PCWSTR(verb.as_ptr()),
-            lpFile: PCWSTR(file.as_ptr()),
-            nShow: SW_SHOW.0,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = ShellExecuteExW(&mut info);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = path;
+/// Work item for the dedicated Properties thread.
+#[cfg(windows)]
+enum PropertiesRequest {
+    Path(PathBuf),
+    Multi(Vec<PathBuf>),
+    ThisPc,
+    RecycleBin,
 }
 
-/// Open the shell Properties dialog for "This PC".
-#[allow(unsafe_code)]
-pub(crate) fn show_this_pc_properties() {
-    #[cfg(windows)]
-    {
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::Shell::{
-            ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-
-        let verb: Vec<u16> = "properties\0".encode_utf16().collect();
-        let this_pc: Vec<u16> = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\0"
-            .encode_utf16()
-            .collect();
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_INVOKEIDLIST,
-            hwnd: HWND::default(),
-            lpVerb: PCWSTR(verb.as_ptr()),
-            lpFile: PCWSTR(this_pc.as_ptr()),
-            nShow: SW_SHOW.0,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = ShellExecuteExW(&mut info);
-        }
-    }
-}
-
-/// Open the combined native Properties dialog for several paths at once
-/// (`SHMultiFileProperties`, the same sheet Explorer shows for a multi-select).
-/// Falls back to one dialog per path if the data object can't be built (e.g.
-/// items don't share a common shell parent).
+/// Queue a Properties sheet on a dedicated STA thread with its own perpetual
+/// message pump. Never open it on the gpui thread: `ShellExecuteExW` and
+/// `SHMultiFileProperties` pump messages while building the sheet, which
+/// re-enters gpui's foreground tasks while the App is already borrowed
+/// (`BorrowMutError` inside a wndproc → process abort). The pump also keeps the
+/// modeless sheet alive after the call returns.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn show_properties_multi(paths: &[PathBuf]) {
+fn queue_properties(request: PropertiesRequest) {
+    use std::sync::mpsc::{Sender, TryRecvError};
+    use std::sync::{Mutex, OnceLock};
+    static TX: OnceLock<Mutex<Sender<PropertiesRequest>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PropertiesRequest>();
+        let spawned = std::thread::Builder::new()
+            .name("atlas-properties".into())
+            .spawn(move || unsafe {
+                use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage,
+                    MSG, PM_REMOVE, QS_ALLINPUT,
+                };
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let mut msg = MSG::default();
+                loop {
+                    loop {
+                        match rx.try_recv() {
+                            Ok(PropertiesRequest::Path(path)) => shell_properties(&path),
+                            Ok(PropertiesRequest::Multi(paths)) => multi_properties(&paths),
+                            Ok(PropertiesRequest::ThisPc) => {
+                                shell_properties_raw("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+                            }
+                            Ok(PropertiesRequest::RecycleBin) => {
+                                shell_properties_raw("::{645FF040-5081-101B-9F08-00AA002F954E}");
+                            }
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => return,
+                        }
+                    }
+                    let _ = MsgWaitForMultipleObjects(None, false, 50, QS_ALLINPUT);
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "could not start properties thread");
+        }
+        Mutex::new(tx)
+    });
+    if let Some(tx) = tx.lock().or_else(atlas_model::sync::recover).ok() {
+        let _ = tx.send(request);
+    }
+}
+
+/// `ShellExecuteExW` "properties" verb. Runs on the Properties thread only.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn shell_properties_raw(target: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+
+    let verb: Vec<u16> = "properties\0".encode_utf16().collect();
+    let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
+        hwnd: HWND::default(),
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = ShellExecuteExW(&mut info);
+    }
+}
+
+#[cfg(windows)]
+fn shell_properties(path: &std::path::Path) {
+    shell_properties_raw(&path.to_string_lossy());
+}
+
+/// Combined sheet for a multi-select (`SHMultiFileProperties`, as Explorer).
+/// Falls back to one sheet per path when the data object can't be built.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn multi_properties(paths: &[PathBuf]) {
     use crate::dnd::windows::data_object::AtlasDataObject;
     use std::sync::atomic::AtomicU32;
     use windows::Win32::System::Ole::DROPEFFECT_COPY;
@@ -1748,9 +2215,36 @@ fn show_properties_multi(paths: &[PathBuf]) {
     let ok = data_obj.is_some_and(|obj| unsafe { SHMultiFileProperties(&obj, 0).is_ok() });
     if !ok {
         for path in paths {
-            show_properties(path);
+            shell_properties(path);
         }
     }
+}
+
+/// Open the native shell Properties dialog for `path` (any file system object).
+/// No-op on non-Windows.
+pub(crate) fn show_properties(path: &std::path::Path) {
+    #[cfg(windows)]
+    queue_properties(PropertiesRequest::Path(path.to_path_buf()));
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+/// Open the shell Properties dialog for "This PC".
+pub(crate) fn show_this_pc_properties() {
+    #[cfg(windows)]
+    queue_properties(PropertiesRequest::ThisPc);
+}
+
+/// Open the native shell Properties dialog for the Recycle Bin.
+pub(crate) fn show_recycle_bin_properties() {
+    #[cfg(windows)]
+    queue_properties(PropertiesRequest::RecycleBin);
+}
+
+/// Open the combined native Properties dialog for several paths at once.
+#[cfg(windows)]
+fn show_properties_multi(paths: &[PathBuf]) {
+    queue_properties(PropertiesRequest::Multi(paths.to_vec()));
 }
 
 /// Rank `titles` against `query` (best first). Standalone so it doesn't need the
@@ -1976,6 +2470,22 @@ fn raw_icon_to_texture(raw: crate::shell_menu::RawIcon) -> Option<Arc<RenderImag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_presets_round_trip_and_snap_grid_sizes() {
+        for preset in VIEW_PRESETS {
+            let size = preset.thumbnail_size().unwrap_or(128.0);
+            assert_eq!(ViewPreset::current(&preset.view_mode(), size), *preset);
+        }
+        assert_eq!(
+            ViewPreset::current(&ViewMode::Grid, 128.0),
+            ViewPreset::IconsLarge
+        );
+        assert_eq!(
+            ViewPreset::current(&ViewMode::Grid, 384.0),
+            ViewPreset::IconsXl
+        );
+    }
 
     #[cfg(windows)]
     #[test]

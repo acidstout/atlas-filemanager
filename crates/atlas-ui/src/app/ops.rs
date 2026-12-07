@@ -9,6 +9,82 @@ use atlas_model::overlay::{Toast, ToastKind};
 use atlas_model::undo::UndoEntry;
 use std::path::PathBuf;
 
+/// A system clipboard read: its text, its files with the cut flag, and whether
+/// it answered at all (see `system_clipboard_replaced`).
+pub(crate) type ClipboardRead = (Option<String>, Option<(Vec<PathBuf>, bool)>, bool);
+
+/// System clipboard work waiting for a gpui context (Wayland without data-control).
+#[cfg(target_os = "linux")]
+pub(crate) enum OsClipboardOp {
+    Write(gpui::ClipboardItem),
+    Paste(PathBuf),
+}
+
+/// A gpui clipboard read as a `ClipboardRead`. Files come from `text/uri-list`, or
+/// from text in the `copy`/`cut` + URI form. gpui has no error type: `None` is an
+/// empty clipboard or an owner that did not send its files in time, and both count
+/// as an answer, so the paste treats the clipboard as replaced (as a timed-out
+/// read does in `paste_files_read`).
+#[cfg(target_os = "linux")]
+fn gpui_clipboard_read(item: Option<gpui::ClipboardItem>) -> ClipboardRead {
+    let Some(item) = item else {
+        return (None, None, true);
+    };
+    let text = item.text();
+    let files = item
+        .entries()
+        .iter()
+        .find_map(|entry| match entry {
+            gpui::ClipboardEntry::ExternalPaths(paths) => Some((paths.paths().to_vec(), false)),
+            _ => None,
+        })
+        .or_else(|| {
+            let (paths, is_cut) = crate::dnd::parse_uri_list_with_cut(text.as_deref()?);
+            (!paths.is_empty()).then_some((paths, is_cut))
+        });
+    (text, files, true)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod gpui_clipboard_read_tests {
+    use super::gpui_clipboard_read;
+    use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths};
+    use std::path::PathBuf;
+
+    #[test]
+    fn files_come_from_external_paths_as_a_copy() {
+        let paths = vec![PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/c")];
+        let item = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::ExternalPaths(ExternalPaths(paths.iter().cloned().collect())),
+                ClipboardEntry::String(ClipboardString::new("/tmp/a b.txt\n/tmp/c".into())),
+            ],
+        };
+        let (text, files, answered) = gpui_clipboard_read(Some(item));
+        assert_eq!(text.as_deref(), Some("/tmp/a b.txt\n/tmp/c"));
+        assert_eq!(files, Some((paths, false)));
+        assert!(answered);
+    }
+
+    #[test]
+    fn a_cut_in_text_form_keeps_its_cut_flag() {
+        let item = ClipboardItem::new_string("cut\nfile:///tmp/moved.txt".into());
+        let (_, files, _) = gpui_clipboard_read(Some(item));
+        assert_eq!(files, Some((vec![PathBuf::from("/tmp/moved.txt")], true)));
+    }
+
+    #[test]
+    fn plain_text_has_no_files_and_nothing_still_answers() {
+        let (text, files, answered) =
+            gpui_clipboard_read(Some(ClipboardItem::new_string("hello".into())));
+        assert_eq!(
+            (text.as_deref(), files, answered),
+            (Some("hello"), None, true)
+        );
+        assert_eq!(gpui_clipboard_read(None), (None, None, true));
+    }
+}
+
 /// Translate a typed per-item failure into user-facing text ("name: detail").
 pub(crate) fn op_error_text(err: &atlas_model::ops::OpError) -> String {
     use atlas_model::ops::OpErrorKind as K;
@@ -79,7 +155,10 @@ pub(crate) fn plan_batch_renames(
     use std::path::PathBuf;
     let moving: Vec<&PathBuf> = pairs.iter().map(|(from, _)| from).collect();
     let clashes = |from: &PathBuf, to: &PathBuf| {
-        from != to && moving.iter().any(|other| crate::app::ops::same_path(other, to))
+        from != to
+            && moving
+                .iter()
+                .any(|other| crate::app::ops::same_path(other, to))
     };
     let mut parked = Vec::new();
     let mut direct = Vec::new();
@@ -158,11 +237,16 @@ impl App {
         let steps = plan_batch_renames(&pairs);
         for (from, to) in &pairs {
             if from != to {
-                self.state.ops.undo_stack.push(UndoEntry::Rename { from: from.clone(), to: to.clone() });
-                let _ = self.tag_db_tx.send(atlas_core::fs::tag_db::TagDbCmd::RenamePath {
-                    old: from.clone(),
-                    new: to.clone(),
+                self.state.ops.undo_stack.push(UndoEntry::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
                 });
+                let _ = self
+                    .tag_db_tx
+                    .send(atlas_core::fs::tag_db::TagDbCmd::RenamePath {
+                        old: from.clone(),
+                        new: to.clone(),
+                    });
             }
         }
         let jobs: Vec<_> = steps
@@ -179,7 +263,15 @@ impl App {
         self.rt.spawn(async move {
             for (from, to, op_id, affected) in jobs {
                 #[cfg(windows)]
-                crate::shell_file_operation::rename_file(from, to, op_id, tx.clone(), affected, owner).await;
+                crate::shell_file_operation::rename_file(
+                    from,
+                    to,
+                    op_id,
+                    tx.clone(),
+                    affected,
+                    owner,
+                )
+                .await;
                 #[cfg(not(windows))]
                 atlas_core::fs::ops::rename_file(from, to, op_id, tx.clone(), affected).await;
             }
@@ -188,32 +280,73 @@ impl App {
 
     #[cfg(windows)]
     pub(crate) fn paste_shortcuts_focused(&mut self) {
-        let Some(dest) = self.tab_data_for(self.state.focused_tile).and_then(|tab| tab.location.fs_dir()).map(std::path::Path::to_path_buf) else { return; };
-        let Some(files) = crate::dnd::windows::ole_clipboard::get_clipboard_files() else { return; };
-        if files.paths.is_empty() { return; }
+        let Some(dest) = self
+            .tab_data_for(self.state.focused_tile)
+            .and_then(|tab| tab.location.fs_dir())
+            .map(std::path::Path::to_path_buf)
+        else {
+            return;
+        };
+        self.paste_shortcuts_to(dest);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn paste_shortcuts_to(&mut self, dest: std::path::PathBuf) {
+        let Some(files) = crate::dnd::windows::ole_clipboard::get_clipboard_files() else {
+            return;
+        };
+        if files.paths.is_empty() {
+            return;
+        }
         let affected_tabs = self.affected_tabs_for_path(&dest);
-        let (id, cancel) = self.state.ops.start_op_labeled(files.paths.len(), rust_i18n::t!("op_creating_shortcuts").to_string());
+        let (id, cancel) = self.state.ops.start_op_labeled(
+            files.paths.len(),
+            rust_i18n::t!("op_creating_shortcuts").to_string(),
+        );
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let total = files.paths.len() as u64;
             let mut errors = Vec::new();
             for (index, source) in files.paths.into_iter().enumerate() {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    errors.push(atlas_model::ops::OpError { path: source, kind: atlas_model::ops::OpErrorKind::Cancelled });
+                    errors.push(atlas_model::ops::OpError {
+                        path: source,
+                        kind: atlas_model::ops::OpErrorKind::Cancelled,
+                    });
                     break;
                 }
-                let _ = tx.send(atlas_model::app_state::BgResult::OpProgress { id, done: index as u64,
-                    total, bytes_done: 0, bytes_total: 0, current_file: source.clone() });
+                let _ = tx.send(atlas_model::app_state::BgResult::OpProgress {
+                    id,
+                    done: index as u64,
+                    total,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    current_file: source.clone(),
+                });
                 let target = dest.clone();
                 let error_path = source.clone();
-                match tokio::task::spawn_blocking(move || crate::shell_file_operation::create_shortcut(source, target)).await {
-                    Ok(Ok(_)) => {},
+                match tokio::task::spawn_blocking(move || {
+                    crate::shell_file_operation::create_shortcut(source, target)
+                })
+                .await
+                {
+                    Ok(Ok(_)) => {}
                     Ok(Err(error)) => errors.push(error),
-                    Err(error) => errors.push(atlas_model::ops::OpError { path: error_path, kind: atlas_model::ops::OpErrorKind::Msg(error.to_string()) }),
+                    Err(error) => errors.push(atlas_model::ops::OpError {
+                        path: error_path,
+                        kind: atlas_model::ops::OpErrorKind::Msg(error.to_string()),
+                    }),
                 }
             }
-            let _ = tx.send(atlas_model::app_state::BgResult::OpComplete { id,
-                result: if errors.is_empty() { Ok(()) } else { Err(errors) }, affected_tabs });
+            let _ = tx.send(atlas_model::app_state::BgResult::OpComplete {
+                id,
+                result: if errors.is_empty() {
+                    Ok(())
+                } else {
+                    Err(errors)
+                },
+                affected_tabs,
+            });
         });
     }
 
@@ -342,11 +475,14 @@ impl App {
             return;
         };
         if let Some(policy) = policy {
-            let built = transfer::build_pairs(&state.clean, &state.conflicts, &policy, &state.request.dest);
+            let built =
+                transfer::build_pairs(&state.clean, &state.conflicts, &policy, &state.request.dest);
             self.spawn_transfer(built.pairs, state.request.kind, state.request.origin);
         }
         while self.state.overlay.transfer_conflict.is_none() {
-            let Some(next) = self.pending_transfers.pop_front() else { break; };
+            let Some(next) = self.pending_transfers.pop_front() else {
+                break;
+            };
             self.request_transfer(next);
         }
     }
@@ -385,12 +521,20 @@ impl App {
             .start_op_labeled(pairs.len(), label.to_string());
         let tx = self.tx.clone();
         let affected: Vec<_> = affected.into_iter().collect();
-        self.operation_feedback.borrow_mut().begin(op_id, pairs.iter().flat_map(|pair| [pair.src.clone(), pair.dst.clone()]));
+        self.operation_feedback.borrow_mut().begin(
+            op_id,
+            pairs
+                .iter()
+                .flat_map(|pair| [pair.src.clone(), pair.dst.clone()]),
+        );
         #[cfg(windows)]
         let owner = self.hwnd;
         self.rt.spawn(async move {
             #[cfg(windows)]
-            crate::shell_file_operation::transfer_with_fallback(pairs, kind, origin, op_id, tx, cancel, affected, owner).await;
+            crate::shell_file_operation::transfer_with_fallback(
+                pairs, kind, origin, op_id, tx, cancel, affected, owner,
+            )
+            .await;
             #[cfg(not(windows))]
             transfer::execute(pairs, kind, origin, op_id, tx, cancel, affected).await;
         });
@@ -447,6 +591,8 @@ impl App {
     ) {
         // Only put local paths on the system clipboard (CF_HDROP / text/uri-list); remote paths
         // are virtual and have no meaning outside Atlas.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut on_system_clipboard = false;
         if remote_id.is_none() {
             #[cfg(windows)]
             if let Err(e) = crate::dnd::windows::ole_clipboard::set_clipboard_files(
@@ -459,13 +605,52 @@ impl App {
 
             #[cfg(unix)]
             {
-                let uri_list = crate::dnd::format_uri_list_with_cut(&paths, is_cut).replace('\0', "");
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(uri_list.clone());
+                let uri_list =
+                    crate::dnd::format_uri_list_with_cut(&paths, is_cut).replace('\0', "");
+                #[cfg(target_os = "linux")]
+                let through_gpui = self.clipboard_through_gpui();
+                #[cfg(not(target_os = "linux"))]
+                let through_gpui = false;
+                #[cfg(target_os = "linux")]
+                let published = if through_gpui {
+                    // The text is one path per line, as other apps get it.
+                    let text = paths
+                        .iter()
+                        .map(|path| path.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.queue_os_clipboard(OsClipboardOp::Write(gpui::ClipboardItem {
+                        entries: vec![
+                            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                                paths.iter().cloned().collect(),
+                            )),
+                            gpui::ClipboardEntry::String(gpui::ClipboardString::new(text)),
+                        ],
+                    }));
+                    true
+                } else {
+                    linux_clipboard::offer_files(&paths, is_cut, &uri_list)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let published = false;
+                on_system_clipboard = published;
+                // arboard has no Wayland path without data-control; gpui has it all.
+                let arboard = (!through_gpui).then(arboard::Clipboard::new);
+                if let Some(Ok(mut cb)) = arboard {
                     #[cfg(target_os = "linux")]
                     {
                         use arboard::{LinuxClipboardKind, SetExtLinux};
-                        let _ = cb.set().clipboard(LinuxClipboardKind::Primary).text(uri_list);
+                        if !published {
+                            let _ = cb.set_text(uri_list.clone());
+                        }
+                        let _ = cb
+                            .set()
+                            .clipboard(LinuxClipboardKind::Primary)
+                            .text(uri_list);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    if !published {
+                        let _ = cb.set_text(uri_list);
                     }
                 }
             }
@@ -475,10 +660,25 @@ impl App {
             target_names,
             is_cut,
             remote_id,
+            on_system_clipboard,
         });
     }
 
     pub(crate) fn paste_files(&mut self, dest: PathBuf) {
+        // Without data-control (GNOME) gpui reads the clipboard; that needs a gpui
+        // context, so the maintenance loop does it and calls `paste_files_read`.
+        #[cfg(target_os = "linux")]
+        if self.clipboard_through_gpui() {
+            self.queue_os_clipboard(OsClipboardOp::Paste(dest));
+            return;
+        }
+        self.paste_files_read(dest, None);
+    }
+
+    /// Pastes the files on the system clipboard into `dest`. `already_read` is the
+    /// clipboard's text, files and whether it answered, when the caller read it.
+    #[cfg_attr(windows, allow(unused_variables))]
+    pub(crate) fn paste_files_read(&mut self, dest: PathBuf, already_read: Option<ClipboardRead>) {
         // The system clipboard is the source of truth on Windows: it sees files
         // copied in Explorer, and goes stale-aware when another app replaces it.
         #[cfg(windows)]
@@ -509,29 +709,29 @@ impl App {
         };
         #[cfg(not(windows))]
         let source = {
-            let sys_text = arboard::Clipboard::new()
-                .ok()
-                .and_then(|mut cb| cb.get_text().ok());
-
-            let mut sys_files = sys_text.as_deref().and_then(|text| {
-                let (paths, ext_cut) = crate::dnd::parse_uri_list_with_cut(text);
-                if paths.is_empty() {
-                    None
-                } else {
-                    Some((paths, ext_cut))
-                }
-            });
-
-            // Also check arboard file_list in case the external app only exposed atoms.URI_LIST
-            if sys_files.is_none() {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if let Ok(paths) = cb.get().file_list() {
-                        if !paths.is_empty() {
-                            sys_files = Some((paths, false));
-                        }
-                    }
-                }
-            }
+            let read_now = || {
+                read_system_clipboard(|cb| {
+                    let text = cb.get_text();
+                    let mut answered = clipboard_answered(&text);
+                    let text = text.ok();
+                    let from_text = text.as_deref().and_then(|text| {
+                        let (paths, ext_cut) = crate::dnd::parse_uri_list_with_cut(text);
+                        (!paths.is_empty()).then_some((paths, ext_cut))
+                    });
+                    // Also check file_list in case the external app only exposed a URI list.
+                    let files = from_text.or_else(|| {
+                        let list = cb.get().file_list();
+                        answered &= clipboard_answered(&list);
+                        list.ok()
+                            .filter(|paths| !paths.is_empty())
+                            .map(|paths| (paths, false))
+                    });
+                    Some((text, files, answered))
+                })
+            };
+            let read = already_read.map_or_else(read_now, |read| Ok(Some(read)));
+            let timed_out = read.is_err();
+            let (sys_text, sys_files, readable) = read.ok().flatten().unwrap_or_default();
 
             match sys_files {
                 Some((sys_paths, ext_cut)) => {
@@ -561,17 +761,13 @@ impl App {
                     }
                 }
                 None => {
-                    let is_remote = self
-                        .state
-                        .ops
-                        .clipboard
-                        .as_ref()
-                        .and_then(|c| c.remote_id.as_ref())
-                        .is_some();
-                    if let Some(text) = &sys_text {
-                        if !text.trim().is_empty() && !is_remote {
-                            self.state.ops.clipboard = None;
-                        }
+                    let internal = self.state.ops.clipboard.as_ref();
+                    let is_remote = internal.and_then(|c| c.remote_id.as_ref()).is_some();
+                    let offered = internal.is_some_and(|c| c.on_system_clipboard);
+                    if system_clipboard_replaced(timed_out, readable, sys_text.as_deref(), offered)
+                        && !is_remote
+                    {
+                        self.state.ops.clipboard = None;
                     }
                     self.state.ops.clipboard.as_ref().map(|c| {
                         (
@@ -604,6 +800,52 @@ impl App {
             policy: ConflictPolicy::Ask,
             origin,
         });
+    }
+
+    /// On Wayland without the data-control protocol (GNOME), the system clipboard
+    /// goes through gpui's own data device instead of wl-clipboard-rs and arboard.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clipboard_through_gpui(&self) -> bool {
+        self.is_wayland && !linux_clipboard::data_control_available()
+    }
+
+    /// Clipboard work needs a gpui context, which actions do not carry: queue it
+    /// for the maintenance loop (`flush_os_clipboard`) and wake it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn queue_os_clipboard(&mut self, op: OsClipboardOp) {
+        self.os_clipboard_ops.push(op);
+        crate::ui_wake::wake();
+    }
+
+    /// Empties the system clipboard, after the files cut onto it were moved.
+    #[cfg(unix)]
+    pub(crate) fn clear_system_clipboard(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.clipboard_through_gpui() {
+            self.queue_os_clipboard(OsClipboardOp::Write(gpui::ClipboardItem::new_string(
+                String::new(),
+            )));
+            return;
+        }
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.clear();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn flush_os_clipboard(&mut self, cx: &mut gpui::Context<Self>) -> bool {
+        let ops = std::mem::take(&mut self.os_clipboard_ops);
+        let had = !ops.is_empty();
+        for op in ops {
+            match op {
+                OsClipboardOp::Write(item) => cx.write_to_clipboard(item),
+                OsClipboardOp::Paste(dest) => {
+                    let read = gpui_clipboard_read(cx.read_from_clipboard());
+                    self.paste_files_read(dest, Some(read));
+                }
+            }
+        }
+        had
     }
 
     pub(crate) fn copy_files(
@@ -661,7 +903,10 @@ impl App {
         to_trash: bool,
         record_undo: bool,
     ) {
-        let to_trash = to_trash && !paths.iter().any(|path| atlas_core::vault::live::is_private(path));
+        let to_trash = to_trash
+            && !paths
+                .iter()
+                .any(|path| atlas_core::vault::live::is_private(path));
         if record_undo && to_trash && !paths.is_empty() {
             self.state.ops.undo_stack.push(UndoEntry::Trash {
                 paths: paths.clone(),
@@ -683,7 +928,10 @@ impl App {
         let owner = self.hwnd;
         self.rt.spawn(async move {
             #[cfg(windows)]
-            crate::shell_file_operation::delete_files(paths, to_trash, op_id, tx, cancel, affected, owner).await;
+            crate::shell_file_operation::delete_files(
+                paths, to_trash, op_id, tx, cancel, affected, owner,
+            )
+            .await;
             #[cfg(not(windows))]
             atlas_core::fs::ops::delete_files(paths, to_trash, op_id, tx, cancel, affected).await;
         });
@@ -746,13 +994,9 @@ impl App {
             .iter()
             .filter_map(|&i| ts.entries.get(i))
             .filter_map(|e| {
-                e.recycle_info().as_ref().map(|info| {
-                    (
-                        e.path(),
-                        info.i_file.clone(),
-                        info.original_path.clone(),
-                    )
-                })
+                e.recycle_info()
+                    .as_ref()
+                    .map(|info| (e.path(), info.i_file.clone(), info.original_path.clone()))
             })
             .collect()
     }
@@ -907,7 +1151,10 @@ impl App {
                     let owner = self.hwnd;
                     self.rt.spawn(async move {
                         #[cfg(windows)]
-                        crate::shell_file_operation::rename_file(to, from, op_id, tx, affected, owner).await;
+                        crate::shell_file_operation::rename_file(
+                            to, from, op_id, tx, affected, owner,
+                        )
+                        .await;
                         #[cfg(not(windows))]
                         atlas_core::fs::ops::rename_file(to, from, op_id, tx, affected).await;
                     });
@@ -943,10 +1190,10 @@ impl App {
                         }
                     }
                     if !items.is_empty() {
-                        let (op_id, _cancel) = self
-                            .state
-                            .ops
-                            .start_op_labeled(items.len(), rust_i18n::t!("op_restoring").to_string());
+                        let (op_id, _cancel) = self.state.ops.start_op_labeled(
+                            items.len(),
+                            rust_i18n::t!("op_restoring").to_string(),
+                        );
                         let tx = self.tx.clone();
                         self.rt.spawn(async move {
                             atlas_core::fs::recycle_bin::restore_items(items, op_id, tx, affected)
@@ -978,7 +1225,10 @@ impl App {
                     let owner = self.hwnd;
                     self.rt.spawn(async move {
                         #[cfg(windows)]
-                        crate::shell_file_operation::rename_file(from, to, op_id, tx, affected, owner).await;
+                        crate::shell_file_operation::rename_file(
+                            from, to, op_id, tx, affected, owner,
+                        )
+                        .await;
                         #[cfg(not(windows))]
                         atlas_core::fs::ops::rename_file(from, to, op_id, tx, affected).await;
                     });
@@ -988,6 +1238,257 @@ impl App {
                 }
             }
             self.state.ops.undo_stack.undo.push_back(entry);
+        }
+    }
+}
+
+/// Whether something other than files now holds the system clipboard, so
+/// Atlas's own cut or copy is stale. A read that timed out counts: the usual
+/// owner that cannot answer is one of Atlas's own text inputs. When Atlas had
+/// `offered` its files on the clipboard itself, a clipboard that answered
+/// (`readable`) without files counts too: Atlas serves its offer until another
+/// app replaces it, so an empty clipboard means that app has quit and its
+/// content went with it. A read that failed for another reason is not
+/// `readable` and keeps the copy.
+#[cfg(not(windows))]
+fn system_clipboard_replaced(
+    timed_out: bool,
+    readable: bool,
+    text: Option<&str>,
+    offered: bool,
+) -> bool {
+    timed_out || (readable && offered) || text.is_some_and(|text| !text.trim().is_empty())
+}
+
+/// The clipboard gave the content or said it holds none of that kind; any
+/// other error (the compositor did not answer) tells nothing about what it holds.
+#[cfg(not(windows))]
+const fn clipboard_answered<T>(read: &Result<T, arboard::Error>) -> bool {
+    !matches!(read, Err(e) if !matches!(e, arboard::Error::ContentNotAvailable))
+}
+
+/// The system clipboard did not answer in time (Linux only).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ClipboardTimedOut;
+
+/// Reads the system clipboard without letting the read freeze the UI.
+/// `Ok(None)` means no clipboard or nothing readable.
+///
+/// On Linux the read runs on a helper thread and gives up after 500 ms. When
+/// Atlas itself owns the Wayland clipboard (text copied in one of its inputs),
+/// the compositor asks the UI thread for the data, so a read that waits on the
+/// UI thread never ends; the helper finishes once the UI thread is free again.
+/// Elsewhere the read runs inline.
+pub(crate) fn read_system_clipboard<T: Send + 'static>(
+    read: impl FnOnce(&mut arboard::Clipboard) -> Option<T> + Send + 'static,
+) -> Result<Option<T>, ClipboardTimedOut> {
+    let read = move || {
+        arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| read(&mut cb))
+    };
+    #[cfg(target_os = "linux")]
+    return off_thread(CLIPBOARD_READ_TIMEOUT, read);
+    #[cfg(not(target_os = "linux"))]
+    Ok(read())
+}
+
+#[cfg(target_os = "linux")]
+const CLIPBOARD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Runs `read` on its own thread and gives up waiting after `timeout`.
+#[cfg(target_os = "linux")]
+fn off_thread<T: Send + 'static>(
+    timeout: std::time::Duration,
+    read: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Result<Option<T>, ClipboardTimedOut> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("clipboard-read".into())
+        .spawn(move || {
+            let _ = tx.send(read());
+        });
+    if spawned.is_err() {
+        return Ok(None);
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(value) => Ok(value),
+        Err(RecvTimeoutError::Timeout) => Err(ClipboardTimedOut),
+        Err(RecvTimeoutError::Disconnected) => Ok(None),
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_clipboard {
+    use std::path::PathBuf;
+    use wl_clipboard_rs::copy::{MimeSource, MimeType, Options, Source};
+
+    /// The formats other apps read for copied files: text/uri-list (file
+    /// managers) and the GNOME and KDE markers that tell Nautilus and Dolphin
+    /// whether to move or copy.
+    pub(super) fn file_offers(paths: &[PathBuf], is_cut: bool) -> [(&'static str, String); 3] {
+        let uris: Vec<String> = paths
+            .iter()
+            .map(|p| crate::dnd::path_to_file_uri(p))
+            .collect();
+        let verb = if is_cut { "cut" } else { "copy" };
+        [
+            (
+                "text/uri-list",
+                uris.iter().map(|u| u.clone() + "\r\n").collect(),
+            ),
+            (
+                "x-special/gnome-copied-files",
+                format!("{verb}\n{}", uris.join("\n")),
+            ),
+            (
+                "application/x-kde-cutselection",
+                if is_cut { "1" } else { "0" }.into(),
+            ),
+        ]
+    }
+
+    /// The plain text comes first: wl-clipboard-rs offers the first text-like
+    /// source under `text/plain;charset=utf-8`, `UTF8_STRING` and the other text
+    /// names editors ask for, and `text/uri-list` counts as text-like too.
+    pub(super) fn sources(paths: &[PathBuf], is_cut: bool, text: &str) -> Vec<MimeSource> {
+        let text = MimeSource {
+            source: Source::Bytes(text.as_bytes().into()),
+            mime_type: MimeType::Text,
+        };
+        std::iter::once(text)
+            .chain(
+                file_offers(paths, is_cut)
+                    .into_iter()
+                    .map(|(mime, body)| MimeSource {
+                        source: Source::Bytes(body.into_bytes().into_boxed_slice()),
+                        mime_type: MimeType::Specific(mime.to_owned()),
+                    }),
+            )
+            .collect()
+    }
+
+    /// Whether wl-clipboard-rs and arboard reach the Wayland clipboard: the
+    /// compositor has a data-control protocol (GNOME's has none). Any other answer
+    /// than the clipboard's types or "empty" counts as no. Asked once per process.
+    pub fn data_control_available() -> bool {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            use wl_clipboard_rs::paste::{get_mime_types, ClipboardType, Error, Seat};
+            matches!(
+                get_mime_types(ClipboardType::Regular, Seat::Unspecified),
+                Ok(_) | Err(Error::ClipboardEmpty | Error::NoMimeType)
+            )
+        })
+    }
+
+    /// Puts copied or cut files on the Wayland clipboard in those formats plus
+    /// `text` for editors. Returns false without a Wayland session that has
+    /// the data-control protocol; the caller then uses arboard's text path.
+    pub fn offer_files(paths: &[PathBuf], is_cut: bool, text: &str) -> bool {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return false;
+        }
+        Options::new()
+            .copy_multi(sources(paths, is_cut, text))
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{file_offers, sources};
+        use std::path::PathBuf;
+        use wl_clipboard_rs::copy::{MimeType, Source};
+
+        #[test]
+        fn copied_files_carry_uri_list_and_cut_markers() {
+            let paths = [
+                PathBuf::from("/home/a/My File.txt"),
+                PathBuf::from("/tmp/b#1"),
+            ];
+            let [uri_list, gnome, kde] = file_offers(&paths, true);
+            assert_eq!(
+                uri_list,
+                (
+                    "text/uri-list",
+                    "file:///home/a/My%20File.txt\r\nfile:///tmp/b%231\r\n".into()
+                )
+            );
+            assert_eq!(
+                gnome,
+                (
+                    "x-special/gnome-copied-files",
+                    "cut\nfile:///home/a/My%20File.txt\nfile:///tmp/b%231".into()
+                )
+            );
+            assert_eq!(kde, ("application/x-kde-cutselection", "1".into()));
+
+            let [_, gnome, kde] = file_offers(&paths[..1], false);
+            assert!(gnome.1.starts_with("copy\n"));
+            assert_eq!(kde.1, "0");
+        }
+
+        #[test]
+        fn a_clipboard_read_that_never_answers_does_not_block_the_caller() {
+            let (_keep_open, never) = std::sync::mpsc::channel::<()>();
+            let read = super::super::off_thread(std::time::Duration::from_millis(20), move || {
+                never.recv().ok().map(|()| "late")
+            });
+            assert_eq!(read, Err(super::super::ClipboardTimedOut));
+            let read =
+                super::super::off_thread(std::time::Duration::from_secs(5), || Some("files"));
+            assert_eq!(read, Ok(Some("files")));
+        }
+
+        #[test]
+        fn a_timed_out_or_text_clipboard_makes_the_internal_cut_stale() {
+            use super::super::system_clipboard_replaced as replaced;
+            assert!(replaced(true, false, None, false));
+            assert!(replaced(false, true, Some("hello"), false));
+            assert!(!replaced(false, true, Some(" \n"), false));
+            assert!(!replaced(false, true, None, false));
+        }
+
+        #[test]
+        fn an_empty_clipboard_makes_files_atlas_offered_stale() {
+            use super::super::system_clipboard_replaced as replaced;
+            // Another app took the clipboard over and quit: nothing is left.
+            assert!(replaced(false, true, None, true));
+            assert!(replaced(false, true, Some(""), true));
+            // Atlas never got its files onto the clipboard (X11, no
+            // data-control): its own copy is all there is.
+            assert!(!replaced(false, true, None, false));
+            // The clipboard could not be opened: no evidence either way.
+            assert!(!replaced(false, false, None, true));
+        }
+
+        #[test]
+        fn only_an_answer_counts_as_an_empty_clipboard() {
+            use super::super::clipboard_answered as answered;
+            assert!(answered(&Ok::<String, _>("text".into())));
+            assert!(answered(&Err::<String, _>(
+                arboard::Error::ContentNotAvailable
+            )));
+            assert!(!answered(&Err::<Vec<PathBuf>, _>(
+                arboard::Error::Unknown {
+                    description: "compositor gone".into()
+                }
+            )));
+        }
+
+        #[test]
+        fn plain_text_is_offered_before_the_uri_list() {
+            let paths = [PathBuf::from("/home/a/x.txt")];
+            let offered = sources(&paths, false, "/home/a/x.txt");
+            assert_eq!(offered[0].mime_type, MimeType::Text);
+            assert_eq!(offered[0].source, Source::Bytes((*b"/home/a/x.txt").into()));
+            let rest: Vec<_> = offered[1..].iter().map(|s| s.mime_type.clone()).collect();
+            assert_eq!(
+                rest,
+                file_offers(&paths, false).map(|(mime, _)| MimeType::Specific(mime.into()))
+            );
         }
     }
 }

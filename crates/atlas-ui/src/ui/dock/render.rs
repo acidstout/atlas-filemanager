@@ -1,8 +1,7 @@
 use gpui::prelude::*;
 use gpui::ColorExt as _;
 use gpui::{
-    div, px, relative, AnyElement, Context, Entity, Focusable, MouseButton,
-    SharedString, Window,
+    div, px, relative, AnyElement, Context, Entity, Focusable, MouseButton, SharedString, Window,
 };
 use gpui_component::{h_flex, v_flex, ActiveTheme as _, ElementExt as _};
 
@@ -15,7 +14,12 @@ use crate::ui::pane_panel::FilePanel;
 use atlas_core::util::display::display_name;
 use atlas_model::layout_tree::{Container, LinearDir, Tile, TileId};
 use atlas_model::location::Location;
-use std::{sync::OnceLock, time::Instant};
+use std::{collections::HashSet, sync::OnceLock, time::Instant};
+
+/// Panes allowed to change bounds (and so re-render, ~0.45 ms each) per frame
+/// during or right after a split/close motion. The rest replay their cached
+/// scene for a frame or two instead of all re-rendering in the same frame.
+const DOCK_REFLOW_PANES_PER_FRAME: usize = 3;
 
 const DOCK_FLAT_HOST_TIMINGS: LayoutRegionTimings = LayoutRegionTimings {
     request_layout: "dock.flat_host.request_layout",
@@ -220,6 +224,40 @@ fn pane_visual_layout(
     (rect, (current.x - rect.x, current.y - rect.y))
 }
 
+/// Keep a retained FLIP layout at the pane's previous origin while it still fits
+/// the dock. The view cache keys on absolute bounds, so a sibling the split merely
+/// shifts would otherwise re-render; paint offset + clip place its pixels the same.
+fn retain_previous_origin(
+    rect: FlatRect,
+    previous: Option<FlatRect>,
+    dock_w: f32,
+    dock_h: f32,
+) -> FlatRect {
+    let Some(previous) = previous else {
+        return rect;
+    };
+    let fits = previous.x >= -0.5
+        && previous.y >= -0.5
+        && previous.x + rect.w <= dock_w + 0.5
+        && previous.y + rect.h <= dock_h + 0.5;
+    if fits {
+        FlatRect {
+            x: previous.x,
+            y: previous.y,
+            ..rect
+        }
+    } else {
+        rect
+    }
+}
+
+fn same_rect(a: FlatRect, b: FlatRect) -> bool {
+    (a.x - b.x).abs() < 0.5
+        && (a.y - b.y).abs() < 0.5
+        && (a.w - b.w).abs() < 0.5
+        && (a.h - b.h).abs() < 0.5
+}
+
 fn pane_exit_paint_offset(
     current: FlatRect,
     retained: FlatRect,
@@ -230,9 +268,17 @@ fn pane_exit_paint_offset(
     // content to the shrinking slot. Both move the content, not just its clip.
     (
         current.x - retained.x
-            + if collapse_axis.0 > 0.0 { current.w - retained.w } else { 0.0 },
+            + if collapse_axis.0 > 0.0 {
+                current.w - retained.w
+            } else {
+                0.0
+            },
         current.y - retained.y
-            + if collapse_axis.1 > 0.0 { current.h - retained.h } else { 0.0 },
+            + if collapse_axis.1 > 0.0 {
+                current.h - retained.h
+            } else {
+                0.0
+            },
     )
 }
 
@@ -333,19 +379,30 @@ impl App {
         let is_dragging = cx.has_active_drag();
         if is_dragging {
             if let Some(pane) = self.state.dragging_pane {
-                let parent = self.state.find_tabs_container(pane).and_then(|id| self.state.find_parent_of(id));
+                let parent = self
+                    .state
+                    .find_tabs_container(pane)
+                    .and_then(|id| self.state.find_parent_of(id));
                 // A Ctrl toggle retargets only a drag collapse. A simultaneous
                 // real close in the same split must retain its own timeline.
-                let real_close = parent.is_some_and(|parent| self.pane_closing.keys()
-                    .any(|closing| self.state.container_contains_pane(parent, *closing)));
+                let real_close = parent.is_some_and(|parent| {
+                    self.pane_closing
+                        .keys()
+                        .any(|closing| self.state.container_contains_pane(parent, *closing))
+                });
                 let collapse = !window.modifiers().control;
-                if !real_close && parent.and_then(|id| self.dock_split_animations.get(&id))
-                    .is_some_and(|animation| animation.closing != collapse) {
+                if !real_close
+                    && parent
+                        .and_then(|id| self.dock_split_animations.get(&id))
+                        .is_some_and(|animation| animation.closing != collapse)
+                {
                     self.animate_pane_drag(pane, collapse);
                 }
             }
         }
-        if !is_dragging { self.tab_reorder_preview = None; }
+        if !is_dragging {
+            self.tab_reorder_preview = None;
+        }
         if !is_dragging && self.state.dragging_pane.is_some() {
             if !self.state.drag_pending {
                 let pane_id = self.state.dragging_pane.unwrap();
@@ -378,7 +435,10 @@ impl App {
                 // Use this layout pass's constraints. Measuring after building
                 // the absolute slots made them trail window resize by a frame.
                 this.dock_root_bounds = Some(bounds);
-                let content = this.state.pane_tree.root
+                let content = this
+                    .state
+                    .pane_tree
+                    .root
                     .and_then(|root| {
                         this.render_flat_tree(root, window, cx)
                             .or_else(|| this.render_tree(root, window, cx))
@@ -390,14 +450,31 @@ impl App {
         .into_any_element()
     }
 
-    fn with_root_drop_zones(&self, content: AnyElement, window: &Window, cx: &Context<Self>) -> AnyElement {
+    fn with_root_drop_zones(
+        &self,
+        content: AnyElement,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         use crate::ui::tab_reorder::RootDropEdge;
         let mut host = div().relative().size_full().child(content);
-        if !cx.active_drag().is_some_and(|drag| drag.value.is::<TabDrag>()) {
+        if !cx
+            .active_drag()
+            .is_some_and(|drag| drag.value.is::<TabDrag>())
+        {
             return host.into_any_element();
         }
-        if !window.modifiers().control && self.state.pane_tree.tiles.iter()
-            .filter(|(_, tile)| matches!(tile, Tile::Pane(_))).take(2).count() < 2 {
+        if !window.modifiers().control
+            && self
+                .state
+                .pane_tree
+                .tiles
+                .iter()
+                .filter(|(_, tile)| matches!(tile, Tile::Pane(_)))
+                .take(2)
+                .count()
+                < 2
+        {
             return host.into_any_element();
         }
         let band = 20.0 * f32::from(window.rem_size()) / crate::ui::BASE_PX;
@@ -406,39 +483,78 @@ impl App {
         let preview_app = cx.entity();
         // Canvas paints without a hitbox. Its translucent prediction therefore
         // cannot intercept the pointer or turn the whole half-window into a zone.
-        host = host.child(gpui::canvas(|bounds, _, _| bounds, move |_, bounds, window, cx| {
-            let mouse = window.mouse_position();
-            if preview_app.read(cx).tab_drop_target_at(f32::from(mouse.x), f32::from(mouse.y)).is_some() {
-                return;
-            }
-            let pos = mouse - bounds.origin;
-            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let Some(edge) = RootDropEdge::at(f32::from(pos.x), f32::from(pos.y), w, h, band) else { return; };
-            let [x, y, w, h] = edge.preview(w, h);
-            let prediction = gpui::Bounds::new(bounds.origin + gpui::point(px(x), px(y)), gpui::size(px(w), px(h)));
-            let pulse = if animate {
-                static CLOCK: OnceLock<Instant> = OnceLock::new();
-                let t = CLOCK.get_or_init(Instant::now).elapsed().as_secs_f32();
-                window.request_animation_frame();
-                0.68 + 0.24 * (t * 5.0).sin().abs()
-            } else { 0.85 };
-            window.paint_quad(gpui::quad(prediction, px(3.0), accent.opacity(0.16), px(2.0), accent.opacity(pulse), gpui::BorderStyle::Solid));
-        }).absolute().inset_0());
-        for edge in [RootDropEdge::RootTop, RootDropEdge::RootBottom, RootDropEdge::RootLeft, RootDropEdge::RootRight] {
+        host = host.child(
+            gpui::canvas(
+                |bounds, _, _| bounds,
+                move |_, bounds, window, cx| {
+                    let mouse = window.mouse_position();
+                    if preview_app
+                        .read(cx)
+                        .tab_drop_target_at(f32::from(mouse.x), f32::from(mouse.y))
+                        .is_some()
+                    {
+                        return;
+                    }
+                    let pos = mouse - bounds.origin;
+                    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    let Some(edge) =
+                        RootDropEdge::at(f32::from(pos.x), f32::from(pos.y), w, h, band)
+                    else {
+                        return;
+                    };
+                    let [x, y, w, h] = edge.preview(w, h);
+                    let prediction = gpui::Bounds::new(
+                        bounds.origin + gpui::point(px(x), px(y)),
+                        gpui::size(px(w), px(h)),
+                    );
+                    let pulse = if animate {
+                        static CLOCK: OnceLock<Instant> = OnceLock::new();
+                        let t = CLOCK.get_or_init(Instant::now).elapsed().as_secs_f32();
+                        window.request_animation_frame();
+                        0.68 + 0.24 * (t * 5.0).sin().abs()
+                    } else {
+                        0.85
+                    };
+                    window.paint_quad(gpui::quad(
+                        prediction,
+                        px(3.0),
+                        accent.opacity(0.16),
+                        px(2.0),
+                        accent.opacity(pulse),
+                        gpui::BorderStyle::Solid,
+                    ));
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+        for edge in [
+            RootDropEdge::RootTop,
+            RootDropEdge::RootBottom,
+            RootDropEdge::RootLeft,
+            RootDropEdge::RootRight,
+        ] {
             let app = cx.entity();
             let target_app = app.clone();
             // Root edges overlap the top/side tab controls. Let the tab under
             // the cursor receive its reorder drop instead of splitting the root.
-            let zone = div().id(SharedString::from(format!("root-drop-{edge:?}"))).absolute()
+            let zone = div()
+                .id(SharedString::from(format!("root-drop-{edge:?}")))
+                .absolute()
                 .can_drop(move |_, window, cx| {
                     let pos = window.mouse_position();
-                    target_app.read(cx).tab_drop_target_at(f32::from(pos.x), f32::from(pos.y)).is_none()
+                    target_app
+                        .read(cx)
+                        .tab_drop_target_at(f32::from(pos.x), f32::from(pos.y))
+                        .is_none()
                 });
             let zone = match edge {
                 RootDropEdge::RootTop => zone.top_0().left_0().right_0().h(px(band)),
                 RootDropEdge::RootBottom => zone.bottom_0().left_0().right_0().h(px(band)),
                 RootDropEdge::RootLeft => zone.left_0().top(px(band)).bottom(px(band)).w(px(band)),
-                RootDropEdge::RootRight => zone.right_0().top(px(band)).bottom(px(band)).w(px(band)),
+                RootDropEdge::RootRight => {
+                    zone.right_0().top(px(band)).bottom(px(band)).w(px(band))
+                }
             };
             host = host.child(zone.on_drop::<TabDrag>(move |drag, window, cx| {
                 app.update(cx, |this, cx| {
@@ -500,37 +616,78 @@ impl App {
         let view = cx.entity();
         let flip_active = active_animation.is_some();
         let stable_flip = flip_active && stable_flip_layout_enabled();
+        let was_flipping = std::mem::replace(&mut self.dock_flip_last_frame, stable_flip);
+        if stable_flip {
+            self.dock_settling = false;
+        } else if was_flipping {
+            self.dock_settling = true;
+        }
         let mut host = div().absolute().inset_0().overflow_hidden();
         let mut closing_panes = Vec::new();
         let mut opening_panes = Vec::new();
         let mut live_panes = Vec::new();
 
+        // Target layout per pane, before the per-frame reflow budget is applied.
+        let mut slots = Vec::with_capacity(panes.len());
         for pane in panes {
             let motion = self.split_motion_for_tile(pane.tile);
             let is_closing = matches!(motion, Some(SplitMotion::Closing));
             let is_opening = matches!(motion, Some(SplitMotion::Opening));
-            let current_rect = pane.rect;
-            if is_closing && (current_rect.w < 12.0 || current_rect.h < 12.0) {
+            if is_closing && (pane.rect.w < 12.0 || pane.rect.h < 12.0) {
                 // A departing pane collapsed below visible threshold needs no scene replay while its logical
                 // teardown is pending during another pane's transition.
                 continue;
             }
-            let (rect, paint_offset) = pane_visual_layout(
-                current_rect,
+            let previous = self.previous_pane_rect(pane.tile, bounds.origin);
+            let (rect, offset) = pane_visual_layout(
+                pane.rect,
                 pane.layout_rect,
                 is_closing,
                 is_opening,
                 stable_flip,
-                self.pane_tabs_bounds
-                    .get(&pane.tile)
-                    .map(|previous| FlatRect {
-                        x: f32::from(previous.origin.x - bounds.origin.x),
-                        y: f32::from(previous.origin.y - bounds.origin.y),
-                        w: f32::from(previous.size.width),
-                        h: f32::from(previous.size.height),
-                    }),
+                previous,
             );
-            if stable_flip {
+            let (rect, offset) = if stable_flip && !is_closing {
+                let rect = retain_previous_origin(rect, previous, w, h);
+                (rect, (pane.rect.x - rect.x, pane.rect.y - rect.y))
+            } else {
+                (rect, offset)
+            };
+            slots.push((pane, is_closing, is_opening, previous, rect, offset));
+        }
+        // A pane whose bounds change re-renders (~0.45 ms). Closing survivors grow
+        // during the motion and every pane reflows after it; spread those over frames.
+        let reflow_candidates: Vec<(TileId, f32)> = slots
+            .iter()
+            .filter(|(_, is_closing, is_opening, ..)| !is_closing && !is_opening)
+            .filter_map(|(pane, _, _, previous, rect, _)| {
+                let previous = (*previous)?;
+                let changes = if stable_flip {
+                    (previous.w - rect.w).abs() >= 0.5 || (previous.h - rect.h).abs() >= 0.5
+                } else {
+                    self.dock_settling && !same_rect(previous, *rect)
+                };
+                changes.then_some((pane.tile, pane.rect.w * pane.rect.h))
+            })
+            .collect();
+        let held = self.hold_reflows_over_budget(reflow_candidates, window);
+        if !stable_flip && held.is_empty() {
+            self.dock_settling = false;
+        }
+
+        for (pane, is_closing, is_opening, previous, rect, paint_offset) in slots {
+            let current_rect = pane.rect;
+            let hold = held.contains(&pane.tile);
+            let (rect, paint_offset) = match previous.filter(|_| hold) {
+                // Waiting for its reflow turn: keep last frame's bounds exactly so
+                // the cached scene replays, translated and clipped to its slot.
+                Some(previous) => (
+                    previous,
+                    (current_rect.x - previous.x, current_rect.y - previous.y),
+                ),
+                None => (rect, paint_offset),
+            };
+            if stable_flip || hold {
                 crate::perf::count("dock.retained_reveal.pane");
                 let offset = if is_closing {
                     pane_exit_paint_offset(current_rect, rect, pane.close_axis)
@@ -655,7 +812,9 @@ impl App {
             let seam = self
                 .dock_split_animations
                 .get(&splitter.container)
-                .filter(|animation| !animation.closing && Some(animation.started) == active_animation)
+                .filter(|animation| {
+                    !animation.closing && Some(animation.started) == active_animation
+                })
                 .map(|animation| {
                     let p = animation.progress();
                     let color = cx.theme().primary.opacity(0.32 * 4.0 * p * (1.0 - p));
@@ -687,8 +846,8 @@ impl App {
             ));
         }
 
-        if stable_flip {
-            // Paint-only FLIP deliberately keeps cached hitboxes at their final
+        if stable_flip || !held.is_empty() {
+            // Paint-only FLIP deliberately keeps cached hitboxes at their retained
             // geometry while panes are visually translated. One dock-wide occluder
             // prevents a short-lived click/drop mismatch without rebuilding every
             // pane's interaction tree on each animation frame.
@@ -697,6 +856,47 @@ impl App {
         }
 
         Some(timed_layout_region("dock.flat_host", DOCK_FLAT_HOST_TIMINGS, host).into_any_element())
+    }
+
+    /// Last prepainted bounds of a pane slot, in dock-local coordinates.
+    fn previous_pane_rect(
+        &self,
+        tile: TileId,
+        dock_origin: gpui::Point<gpui::Pixels>,
+    ) -> Option<FlatRect> {
+        self.pane_tabs_bounds.get(&tile).map(|previous| FlatRect {
+            x: f32::from(previous.origin.x - dock_origin.x),
+            y: f32::from(previous.origin.y - dock_origin.y),
+            w: f32::from(previous.size.width),
+            h: f32::from(previous.size.height),
+        })
+    }
+
+    /// Panes whose bounds change this frame re-render. Let the focused/largest few
+    /// reflow now and hold the rest at last frame's bounds (cached scene replay);
+    /// returns the held panes and drives the next frame while any remain.
+    fn hold_reflows_over_budget(
+        &mut self,
+        candidates: Vec<(TileId, f32)>,
+        window: &mut Window,
+    ) -> HashSet<TileId> {
+        let focused = self.state.focused_tile;
+        let focused_tabs = self.state.find_tabs_container(focused);
+        let mut queue: Vec<(bool, f32, TileId)> = candidates
+            .into_iter()
+            .map(|(tile, area)| (tile == focused || Some(tile) == focused_tabs, area, tile))
+            .collect();
+        queue.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+        let held: HashSet<TileId> = queue
+            .iter()
+            .skip(DOCK_REFLOW_PANES_PER_FRAME)
+            .map(|(_, _, tile)| *tile)
+            .collect();
+        crate::perf::count_by("dock.reflow.held", held.len() as u64);
+        if !held.is_empty() {
+            window.request_animation_frame();
+        }
+        held
     }
 
     fn collect_flat_layout(
@@ -758,13 +958,19 @@ impl App {
                         }
                     }
                 }
-                let drag_collapsing = cx.has_active_drag() && !window.modifiers().control
-                    && self.state.dragging_pane.is_some_and(|pane| linear.children.iter()
-                        .any(|child| self.drag_vacates_container(*child, pane)));
-                let closing_layout = drag_collapsing || self
-                    .dock_split_animations
-                    .get(&id)
-                    .is_some_and(|animation| animation.closing)
+                let drag_collapsing = cx.has_active_drag()
+                    && !window.modifiers().control
+                    && self.state.dragging_pane.is_some_and(|pane| {
+                        linear
+                            .children
+                            .iter()
+                            .any(|child| self.drag_vacates_container(*child, pane))
+                    });
+                let closing_layout = drag_collapsing
+                    || self
+                        .dock_split_animations
+                        .get(&id)
+                        .is_some_and(|animation| animation.closing)
                     || linear.children.iter().any(|child| {
                         matches!(
                             self.split_motion_for_tile(*child),
@@ -780,7 +986,8 @@ impl App {
                     .dock_split_animations
                     .get(&id)
                     .filter(|animation| {
-                        !self.state.settings.disable_animations && !animation.done()
+                        !self.state.settings.disable_animations
+                            && !animation.done()
                             && animation.from.len() == linear.children.len()
                     })
                     .cloned();
@@ -792,7 +999,7 @@ impl App {
                 };
                 let share_sum = shares.iter().copied().filter(|v| *v > 0.0).sum::<f32>();
 
-                let splitter_size = 5.0;
+                let splitter_size = crate::ui::dock::GUTTER;
                 let span = match linear.dir {
                     LinearDir::Horizontal => rect.w,
                     LinearDir::Vertical => rect.h,
@@ -807,8 +1014,17 @@ impl App {
                     .get(&id)
                     .filter(|animation| animation.closing)
                     .and_then(|animation| animation.closing_ix)
-                    .or_else(|| drag_collapsing.then(|| linear.children.iter().position(|child|
-                        self.state.dragging_pane.is_some_and(|pane| self.drag_vacates_container(*child, pane)))).flatten())
+                    .or_else(|| {
+                        drag_collapsing
+                            .then(|| {
+                                linear.children.iter().position(|child| {
+                                    self.state.dragging_pane.is_some_and(|pane| {
+                                        self.drag_vacates_container(*child, pane)
+                                    })
+                                })
+                            })
+                            .flatten()
+                    })
                     .or_else(|| {
                         linear.children.iter().position(|child| {
                             matches!(
@@ -818,14 +1034,24 @@ impl App {
                         })
                     });
                 let mut splitter_gaps = crate::app::DockSplitAnimation::gap_targets(&shares)
-                    .iter().map(|factor| splitter_size * factor).collect::<Vec<_>>();
-                if let Some(splitter_ix) = closing_ix.and_then(|ix| closing_splitter_index(ix, num_splitters)) {
+                    .iter()
+                    .map(|factor| splitter_size * factor)
+                    .collect::<Vec<_>>();
+                if let Some(splitter_ix) =
+                    closing_ix.and_then(|ix| closing_splitter_index(ix, num_splitters))
+                {
                     splitter_gaps[splitter_ix] = 0.0;
                 }
-                let start_splitter_gaps = flip_animation.as_ref()
+                let start_splitter_gaps = flip_animation
+                    .as_ref()
                     .filter(|animation| animation.from_gap_factors.len() == num_splitters)
-                    .map(|animation| animation.from_gap_factors.iter()
-                        .map(|factor| splitter_size * factor).collect::<Vec<_>>())
+                    .map(|animation| {
+                        animation
+                            .from_gap_factors
+                            .iter()
+                            .map(|factor| splitter_size * factor)
+                            .collect::<Vec<_>>()
+                    })
                     .unwrap_or_else(|| splitter_gaps.clone());
                 let available = (span - splitter_gaps.iter().sum::<f32>()).max(0.0);
                 let layout_available = (layout_span - splitter_gaps.iter().sum::<f32>()).max(0.0);
@@ -1037,13 +1263,19 @@ impl App {
                         }
                     }
                 }
-                let drag_collapsing = cx.has_active_drag() && !window.modifiers().control
-                    && self.state.dragging_pane.is_some_and(|pane| linear.children.iter()
-                        .any(|child| self.drag_vacates_container(*child, pane)));
-                let closing_layout = drag_collapsing || self
-                    .dock_split_animations
-                    .get(&id)
-                    .is_some_and(|animation| animation.closing)
+                let drag_collapsing = cx.has_active_drag()
+                    && !window.modifiers().control
+                    && self.state.dragging_pane.is_some_and(|pane| {
+                        linear
+                            .children
+                            .iter()
+                            .any(|child| self.drag_vacates_container(*child, pane))
+                    });
+                let closing_layout = drag_collapsing
+                    || self
+                        .dock_split_animations
+                        .get(&id)
+                        .is_some_and(|animation| animation.closing)
                     || linear.children.iter().any(|child| {
                         matches!(
                             self.split_motion_for_tile(*child),
@@ -1066,14 +1298,23 @@ impl App {
                 let view = cx.entity();
                 let child_count = children.len();
                 let num_splitters = child_count.saturating_sub(1);
-                let splitter_size = 5.0; // from resize.rs splitter thickness
+                let splitter_size = crate::ui::dock::GUTTER;
                 let closing_ix = self
                     .dock_split_animations
                     .get(&id)
                     .filter(|animation| animation.closing)
                     .and_then(|animation| animation.closing_ix)
-                    .or_else(|| drag_collapsing.then(|| linear.children.iter().position(|child|
-                        self.state.dragging_pane.is_some_and(|pane| self.drag_vacates_container(*child, pane)))).flatten())
+                    .or_else(|| {
+                        drag_collapsing
+                            .then(|| {
+                                linear.children.iter().position(|child| {
+                                    self.state.dragging_pane.is_some_and(|pane| {
+                                        self.drag_vacates_container(*child, pane)
+                                    })
+                                })
+                            })
+                            .flatten()
+                    })
                     .or_else(|| {
                         linear.children.iter().position(|child| {
                             matches!(
@@ -1331,9 +1572,18 @@ impl App {
                 hash_instant(&mut h, anim.started);
             }
         }
-        // Global state that changes chrome, Alt overlay for alt-drag
+        // Global state that changes chrome, Alt overlay for Hyprland
         // drag, and active drag state for body drop zones.
         self.state.profiles.active().theme.hash(&mut h);
+        // Tab icons come from the icon pack and arrive asynchronously.
+        std::mem::discriminant(&self.state.settings.icon_style).hash(&mut h);
+        self.file_icon(&App::file_icon_ref_for_path(
+            std::path::PathBuf::new(),
+            true,
+        ))
+        .texture()
+        .map(|tex| tex.id)
+        .hash(&mut h);
         self.state.settings.glass_opacity.to_bits().hash(&mut h);
         self.state.settings.show_titlebar.hash(&mut h);
         if self.state.settings.show_titlebar {
@@ -1384,11 +1634,9 @@ impl App {
         let active_theme = self.state.profiles.active().theme.as_str();
         let is_glass = active_theme.ends_with(" Glass");
         let windows_theme = is_windows_theme(active_theme);
-        let panel_bg = if is_glass || windows_theme {
-            cx.theme().colors.list
-        } else {
-            cx.theme().background
-        };
+        // The pane card is the list surface; the window canvas behind it is
+        // `background`. Themes where the two differ read as one canvas + card.
+        let panel_bg = cx.theme().colors.list;
         let active_id = active.unwrap_or_else(|| *children.first().unwrap());
         let content = active
             .map(|id| {
@@ -1447,10 +1695,8 @@ impl App {
             |s| s.opacity(0.65),
         )
         .when(is_glass, |s| s.glass_surface(panel_bg))
-        .when(!is_glass, |s| s.rounded(cx.theme().radius_lg).bg(panel_bg))
-        .when(!is_glass && !windows_theme, |s| {
-            s.border_1().border_color(cx.theme().border.opacity(0.55))
-        });
+        // Islands separate by tone and gutter, never by an outline.
+        .when(!is_glass, |s| s.rounded(cx.theme().radius_lg).bg(panel_bg));
 
         let is_mod = window.modifiers().alt;
         let activate_drag_app = cx.entity().clone();
@@ -1467,7 +1713,7 @@ impl App {
                     "pane.drag_overlay",
                     div()
                         .id(gpui::SharedString::from(format!(
-                            "alt-drag-{}",
+                            "hyprland-drag-{}",
                             active_id.0
                         )))
                         .absolute()
@@ -1512,7 +1758,7 @@ impl App {
                         })
                         .on_mouse_down(MouseButton::Right, move |ev, _window, cx| {
                             app_for_resize.update(cx, |this, _cx| {
-                                this.start_alt_resize(active_id, ev.position);
+                                this.start_hyprland_resize(active_id, ev.position);
                             });
                             cx.stop_propagation();
                         }),
@@ -1560,7 +1806,7 @@ impl App {
         };
 
         let app = cx.entity();
-        let strip_height = crate::ui::rem_px(if windows_theme { 46.0 } else { 34.0 });
+        let strip_height = crate::ui::rem_px(if windows_theme { 46.0 } else { 40.0 });
         let font = crate::ui::surface::chrome_ui_font(window);
         let font_size = crate::ui::surface::chrome_font_size_tabs(window, windows_theme);
 
@@ -1571,11 +1817,7 @@ impl App {
                 .tab_data_for(*pane_id)
                 .map(|t| {
                     let tag_color = match &t.location {
-                        Location::Tag(id) => self
-                            .state
-                            .tag_cache
-                            .def(*id)
-                            .map(|def| def.color),
+                        Location::Tag(id) => self.state.tag_cache.def(*id).map(|def| def.color),
                         _ => None,
                     };
                     let label = match &t.location {
@@ -1588,6 +1830,33 @@ impl App {
                     (label, tag_color)
                 })
                 .unwrap_or_else(|| (rust_i18n::t!("fallback_tab_title").to_string(), None));
+            // Directories use the active icon pack (Shell / theme / Atlas art),
+            // exactly like the sidebar and file rows.
+            let folder = self
+                .tab_data_for(*pane_id)
+                .and_then(|t| t.location.fs_dir().map(|p| p.to_path_buf()));
+            let icon_px = 18.0 * f32::from(window.rem_size()) / crate::ui::BASE_PX;
+            let icon_tex = folder.and_then(|path| {
+                // Shell icons are per path, so Videos/Downloads/... get their
+                // special folder art (same source as the sidebar).
+                #[cfg(target_os = "windows")]
+                if self.native_file_icons() {
+                    if let Some(tex) = self.grid_thumbnail(&path) {
+                        return Some(tex);
+                    }
+                    self.request_shell_thumbnail_or_icon(&path);
+                }
+                let file = App::file_icon_ref_for_path(path, true);
+                self.maybe_request_file_icon(&file);
+                self.file_icon(&file).texture_for_size(icon_px)
+            });
+            let icon =
+                self.tab_data_for(*pane_id)
+                    .map_or(AtlasIcon::Folder, |t| match &t.location {
+                        Location::RecycleBin => AtlasIcon::Trash,
+                        Location::Remote { .. } => AtlasIcon::Cloud,
+                        _ => AtlasIcon::Folder,
+                    });
 
             tab_items.push(crate::ui::views::tabs_bar_element::TabBarItem {
                 pane_id: *pane_id,
@@ -1595,13 +1864,19 @@ impl App {
                 is_active: Some(*pane_id) == active,
                 tag_rgb: tag_color,
                 closing: self.tab_closing.get(pane_id).copied(),
+                icon,
+                icon_tex,
             });
         }
 
         let geometry = std::rc::Rc::new(std::cell::RefCell::new(
-            crate::ui::views::tabs_bar_element::TabDropGeometry::default()));
-        let reorder = self.tab_reorder_preview.as_ref().filter(|preview|
-            preview.children == children && cx.has_active_drag()).cloned();
+            crate::ui::views::tabs_bar_element::TabDropGeometry::default(),
+        ));
+        let reorder = self
+            .tab_reorder_preview
+            .as_ref()
+            .filter(|preview| preview.children == children && cx.has_active_drag())
+            .cloned();
         let instant = self.state.settings.disable_animations || cx.reduce_motion();
         let tabs_bar = crate::ui::views::tabs_bar_element::TabsBarElement::new(
             app.downgrade(),
@@ -1617,14 +1892,10 @@ impl App {
             tab_fg,
             muted,
             border,
-            cx.theme().accent,
-        ).interaction(geometry.clone(), reorder, instant);
+        )
+        .interaction(geometry.clone(), reorder, instant);
 
-        let mut strip_container = div()
-            .relative()
-            .w_full()
-            .h(strip_height)
-            .child(tabs_bar);
+        let mut strip_container = div().relative().w_full().h(strip_height).child(tabs_bar);
         let preview_app = app.clone();
         let preview_children = children.clone();
         let drop_app = app.clone();
@@ -1633,21 +1904,48 @@ impl App {
             .on_drag_move::<TabDrag>(move |event, _window, cx| {
                 let dragged = event.drag(cx).pane_id;
                 let inside = event.bounds.contains(&event.event.position);
-                let boundary = geometry.borrow().boundary_at(f32::from(event.event.position.x - event.bounds.left()));
+                let boundary = geometry
+                    .borrow()
+                    .boundary_at(f32::from(event.event.position.x - event.bounds.left()));
                 preview_app.update(cx, |this, cx| {
-                    let next = inside.then(|| crate::ui::tab_reorder::TabReorderPreview { dragged, children: preview_children.clone(), boundary, copying: event.event.modifiers.control });
-                    if !inside && this.tab_reorder_preview.as_ref().is_none_or(|preview| preview.children != preview_children) { return; }
+                    let next = inside.then(|| crate::ui::tab_reorder::TabReorderPreview {
+                        dragged,
+                        children: preview_children.clone(),
+                        boundary,
+                        copying: event.event.modifiers.control,
+                    });
+                    if !inside
+                        && this
+                            .tab_reorder_preview
+                            .as_ref()
+                            .is_none_or(|preview| preview.children != preview_children)
+                    {
+                        return;
+                    }
                     if this.tab_reorder_preview != next {
                         this.tab_reorder_preview = next;
-                        for view in this.pane_tabs_cache.values() { view.update(cx, |_, cx| cx.notify()); }
+                        for view in this.pane_tabs_cache.values() {
+                            view.update(cx, |_, cx| cx.notify());
+                        }
                         cx.notify();
                     }
                 });
             })
             .on_drop::<TabDrag>(move |drag, window, cx| {
                 drop_app.update(cx, |this, cx| {
-                    let boundary = this.tab_reorder_preview.as_ref().filter(|preview| preview.dragged == drag.pane_id && preview.children == drop_children).map_or(drop_children.len(), |preview| preview.boundary);
-                    tracing::debug!(pane = drag.pane_id.0, boundary, targets = drop_children.len(), "dnd tab strip drop");
+                    let boundary = this
+                        .tab_reorder_preview
+                        .as_ref()
+                        .filter(|preview| {
+                            preview.dragged == drag.pane_id && preview.children == drop_children
+                        })
+                        .map_or(drop_children.len(), |preview| preview.boundary);
+                    tracing::debug!(
+                        pane = drag.pane_id.0,
+                        boundary,
+                        targets = drop_children.len(),
+                        "dnd tab strip drop"
+                    );
                     if let Some(id) = this.tab_for_drop(drag.pane_id, window.modifiers().control) {
                         this.commit_tab_reorder(id, &drop_children, boundary);
                     }
@@ -1664,7 +1962,9 @@ impl App {
                     let paths = d.paths.clone();
                     drop_app_ext.update(cx, |this, cx| {
                         let pos = window.mouse_position();
-                        let target = this.tab_drop_target_at(f32::from(pos.x), f32::from(pos.y)).unwrap_or(target);
+                        let target = this
+                            .tab_drop_target_at(f32::from(pos.x), f32::from(pos.y))
+                            .unwrap_or(target);
                         if let Some(command) = this.tab_drop_command(target) {
                             this.execute_drag_hover_drop_command(command, paths, true);
                         }
@@ -1675,7 +1975,9 @@ impl App {
                     let paths = paths.paths().to_vec();
                     drop_app_ext2.update(cx, |this, cx| {
                         let pos = window.mouse_position();
-                        let target = this.tab_drop_target_at(f32::from(pos.x), f32::from(pos.y)).unwrap_or(target);
+                        let target = this
+                            .tab_drop_target_at(f32::from(pos.x), f32::from(pos.y))
+                            .unwrap_or(target);
                         if let Some(command) = this.tab_drop_command(target) {
                             this.execute_drag_hover_drop_command(command, paths, false);
                         }
@@ -1740,7 +2042,11 @@ impl App {
                     .w(relative(0.35))
                     .on_drop::<TabDrag>(move |drag, window, cx| {
                         overlay_left_app.update(cx, |this, cx| {
-                            if let Some(id) = this.tab_for_drop(drag.pane_id, window.modifiers().control) { this.split_existing_tab(target, id, false, true); }
+                            if let Some(id) =
+                                this.tab_for_drop(drag.pane_id, window.modifiers().control)
+                            {
+                                this.split_existing_tab(target, id, false, true);
+                            }
                             cx.notify();
                         });
                     })
@@ -1760,7 +2066,11 @@ impl App {
                     .w(relative(0.35))
                     .on_drop::<TabDrag>(move |drag, window, cx| {
                         overlay_right_app.update(cx, |this, cx| {
-                            if let Some(id) = this.tab_for_drop(drag.pane_id, window.modifiers().control) { this.split_existing_tab(target, id, false, false); }
+                            if let Some(id) =
+                                this.tab_for_drop(drag.pane_id, window.modifiers().control)
+                            {
+                                this.split_existing_tab(target, id, false, false);
+                            }
                             cx.notify();
                         });
                     })
@@ -1780,7 +2090,11 @@ impl App {
                     .h(relative(0.25))
                     .on_drop::<TabDrag>(move |drag, window, cx| {
                         overlay_top_app.update(cx, |this, cx| {
-                            if let Some(id) = this.tab_for_drop(drag.pane_id, window.modifiers().control) { this.split_existing_tab(target, id, true, true); }
+                            if let Some(id) =
+                                this.tab_for_drop(drag.pane_id, window.modifiers().control)
+                            {
+                                this.split_existing_tab(target, id, true, true);
+                            }
                             cx.notify();
                         });
                     })
@@ -1800,7 +2114,11 @@ impl App {
                     .h(relative(0.25))
                     .on_drop::<TabDrag>(move |drag, window, cx| {
                         overlay_bottom_app.update(cx, |this, cx| {
-                            if let Some(id) = this.tab_for_drop(drag.pane_id, window.modifiers().control) { this.split_existing_tab(target, id, true, false); }
+                            if let Some(id) =
+                                this.tab_for_drop(drag.pane_id, window.modifiers().control)
+                            {
+                                this.split_existing_tab(target, id, true, false);
+                            }
                             cx.notify();
                         });
                     })
@@ -1820,7 +2138,11 @@ impl App {
                     .bottom(relative(0.25))
                     .on_drop::<TabDrag>(move |drag, window, cx| {
                         overlay_center_app.update(cx, |this, cx| {
-                            if let Some(id) = this.tab_for_drop(drag.pane_id, window.modifiers().control) { this.move_tab_before(id, target); }
+                            if let Some(id) =
+                                this.tab_for_drop(drag.pane_id, window.modifiers().control)
+                            {
+                                this.move_tab_before(id, target);
+                            }
                             cx.notify();
                         });
                     })
@@ -1982,50 +2304,165 @@ mod tests {
 
     #[test]
     fn trailing_close_keeps_prepaint_inside_the_dock() {
-        let previous = FlatRect { x: 400.0, y: 0.0, w: 400.0, h: 500.0 };
-        let current = FlatRect { x: 700.0, w: 100.0, ..previous };
-        let final_rect = FlatRect { x: 800.0, w: 0.0, ..previous };
-        let (layout, _) = pane_visual_layout(current, final_rect, true, false, true, Some(previous));
+        let previous = FlatRect {
+            x: 400.0,
+            y: 0.0,
+            w: 400.0,
+            h: 500.0,
+        };
+        let current = FlatRect {
+            x: 700.0,
+            w: 100.0,
+            ..previous
+        };
+        let final_rect = FlatRect {
+            x: 800.0,
+            w: 0.0,
+            ..previous
+        };
+        let (layout, _) =
+            pane_visual_layout(current, final_rect, true, false, true, Some(previous));
         assert_eq!(layout.x, previous.x);
         assert_eq!(layout.w, previous.w);
         let offset = pane_exit_paint_offset(current, layout, (-1.0, 0.0));
-        assert_eq!(offset.0, 300.0, "content must leave with the seam, not stay pinned");
+        assert_eq!(
+            offset.0, 300.0,
+            "content must leave with the seam, not stay pinned"
+        );
     }
 
     #[test]
     fn closing_content_moves_outward_on_both_axes_with_stable_layout() {
-        let retained = FlatRect { x: 100.0, y: 200.0, w: 400.0, h: 300.0 };
+        let retained = FlatRect {
+            x: 100.0,
+            y: 200.0,
+            w: 400.0,
+            h: 300.0,
+        };
         for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let horizontal_loss = retained.w * fraction;
             let vertical_loss = retained.h * fraction;
-            let leading_x = FlatRect { w: retained.w - horizontal_loss, ..retained };
-            let trailing_x = FlatRect { x: retained.x + horizontal_loss, ..leading_x };
-            let leading_y = FlatRect { h: retained.h - vertical_loss, ..retained };
-            let trailing_y = FlatRect { y: retained.y + vertical_loss, ..leading_y };
-            assert_eq!(pane_exit_paint_offset(leading_x, retained, (1.0, 0.0)), (-horizontal_loss, 0.0));
-            assert_eq!(pane_exit_paint_offset(trailing_x, retained, (-1.0, 0.0)), (horizontal_loss, 0.0));
-            assert_eq!(pane_exit_paint_offset(leading_y, retained, (0.0, 1.0)), (0.0, -vertical_loss));
-            assert_eq!(pane_exit_paint_offset(trailing_y, retained, (0.0, -1.0)), (0.0, vertical_loss));
+            let leading_x = FlatRect {
+                w: retained.w - horizontal_loss,
+                ..retained
+            };
+            let trailing_x = FlatRect {
+                x: retained.x + horizontal_loss,
+                ..leading_x
+            };
+            let leading_y = FlatRect {
+                h: retained.h - vertical_loss,
+                ..retained
+            };
+            let trailing_y = FlatRect {
+                y: retained.y + vertical_loss,
+                ..leading_y
+            };
+            assert_eq!(
+                pane_exit_paint_offset(leading_x, retained, (1.0, 0.0)),
+                (-horizontal_loss, 0.0)
+            );
+            assert_eq!(
+                pane_exit_paint_offset(trailing_x, retained, (-1.0, 0.0)),
+                (horizontal_loss, 0.0)
+            );
+            assert_eq!(
+                pane_exit_paint_offset(leading_y, retained, (0.0, 1.0)),
+                (0.0, -vertical_loss)
+            );
+            assert_eq!(
+                pane_exit_paint_offset(trailing_y, retained, (0.0, -1.0)),
+                (0.0, vertical_loss)
+            );
         }
     }
 
     #[test]
     fn expanding_survivor_uses_a_stable_target_extent() {
-        let previous = FlatRect { x: 0.0, y: 0.0, w: 200.0, h: 300.0 };
-        let final_rect = FlatRect { w: 400.0, h: 600.0, ..previous };
+        let previous = FlatRect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 300.0,
+        };
+        let final_rect = FlatRect {
+            w: 400.0,
+            h: 600.0,
+            ..previous
+        };
         for fraction in [0.0, 0.2, 0.5, 0.9] {
-            let current = FlatRect { w: 200.0 + 200.0 * fraction, h: 300.0 + 300.0 * fraction, ..previous };
-            let (layout, _) = pane_visual_layout(current, final_rect, false, false, true, Some(previous));
+            let current = FlatRect {
+                w: 200.0 + 200.0 * fraction,
+                h: 300.0 + 300.0 * fraction,
+                ..previous
+            };
+            let (layout, _) =
+                pane_visual_layout(current, final_rect, false, false, true, Some(previous));
             assert_eq!((layout.w, layout.h), (400.0, 600.0));
         }
     }
 
     #[test]
+    fn shifted_sibling_keeps_its_previous_origin_for_cache_reuse() {
+        let previous = FlatRect {
+            x: 300.0,
+            y: 0.0,
+            w: 200.0,
+            h: 500.0,
+        };
+        let current = FlatRect {
+            x: 270.0,
+            w: 190.0,
+            ..previous
+        };
+        let final_rect = FlatRect {
+            x: 240.0,
+            w: 180.0,
+            ..previous
+        };
+        let (layout, _) =
+            pane_visual_layout(current, final_rect, false, false, true, Some(previous));
+        let layout = retain_previous_origin(layout, Some(previous), 1000.0, 500.0);
+        assert!(
+            same_rect(layout, previous),
+            "unchanged bounds keep the view cache valid"
+        );
+    }
+
+    #[test]
+    fn retained_origin_falls_back_when_it_would_leave_the_dock() {
+        let previous = FlatRect {
+            x: 600.0,
+            y: 0.0,
+            w: 300.0,
+            h: 500.0,
+        };
+        let grown = FlatRect {
+            x: 300.0,
+            w: 600.0,
+            ..previous
+        };
+        let layout = retain_previous_origin(grown, Some(previous), 1000.0, 500.0);
+        assert_eq!(layout.x, 300.0);
+    }
+
+    #[test]
     fn without_retention_uses_the_current_geometry() {
-        let current = FlatRect { x: 10.0, y: 20.0, w: 90.0, h: 400.0 };
-        let final_rect = FlatRect { w: 220.0, ..current };
+        let current = FlatRect {
+            x: 10.0,
+            y: 20.0,
+            w: 90.0,
+            h: 400.0,
+        };
+        let final_rect = FlatRect {
+            w: 220.0,
+            ..current
+        };
         let (layout, offset) = pane_visual_layout(current, final_rect, false, true, false, None);
-        assert_eq!((layout.x, layout.y, layout.w, layout.h), (10.0, 20.0, 90.0, 400.0));
+        assert_eq!(
+            (layout.x, layout.y, layout.w, layout.h),
+            (10.0, 20.0, 90.0, 400.0)
+        );
         assert_eq!(offset, (0.0, 0.0));
     }
 }

@@ -18,6 +18,7 @@ use crate::app::App;
 use crate::input::action::Action;
 use crate::ui::icons::{icon, AtlasIcon};
 use crate::ui::motion;
+use atlas_model::clamp::ClampLenient;
 use gpui::prelude::*;
 use gpui::AnimationExt;
 use gpui::ColorExt as _;
@@ -88,12 +89,12 @@ fn panel_geometry(
         .max(1.0);
     let min_height =
         (chrome_height + PANEL_ITEM_HEIGHT * zoom * PANEL_MIN_VISIBLE_ROWS).min(max_height);
-    let panel_height = (chrome_height + content_height).clamp(min_height, max_height);
+    let panel_height = (chrome_height + content_height).clamp_lenient(min_height, max_height);
     PanelGeometry {
         width: (PANEL_WIDTH * zoom).min((width - 2.0 * gutter).max(1.0)),
         height: panel_height,
         top: (height * PANEL_TOP_VIEWPORT_RATIO)
-            .clamp(gutter, (height - gutter - panel_height).max(gutter)),
+            .clamp_lenient(gutter, (height - gutter - panel_height).max(gutter)),
     }
 }
 
@@ -319,7 +320,8 @@ impl App {
     ) -> Entity<InputState> {
         match kind {
             PaletteKind::Goto => {
-                // A pending pre-fill (Ctrl+L) seeds the input on creation only.
+                // A pending pre-fill (Ctrl+L) seeds the input on creation only,
+                // selected in full so Ctrl+C copies the path or typing replaces it.
                 let prefill = if self.goto_input.is_none() {
                     self.goto_prefill.take().unwrap_or_default()
                 } else {
@@ -327,7 +329,7 @@ impl App {
                 };
                 self.goto_input
                     .get_or_insert_with(|| {
-                        crate::ui::text_input::single_line(
+                        crate::ui::text_input::single_line_selected(
                             window,
                             cx,
                             rust_i18n::t!("palette_search_files"),
@@ -408,8 +410,7 @@ impl App {
             state.scroll_to_selected = true;
             // A fresh open or a new query always starts from the top; the shared
             // handle would otherwise keep the previous palette's offset.
-            self.palette_scroll
-                .set_offset(gpui::point(px(0.), px(0.)));
+            self.palette_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
         let colors = {
             let t = cx.theme();
@@ -503,7 +504,7 @@ impl App {
 
         // ── rows ────────────────────────────────────────────────────────────
         // Each row's height (base px) mirrors the fixed height its element is built
-        // with, so the IMM list can position rows without measuring them.
+        // with, so the DG list can position rows without measuring them.
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut row_heights: Vec<f32> = Vec::new();
         let mut gi = 0usize;
@@ -607,14 +608,17 @@ impl App {
             .overflow_y_scroll()
             .track_scroll(&self.palette_scroll);
         let scroller = if empty {
-            scroller.p_1().pr(crate::ui::rem_px(SCROLLBAR_GUTTER)).child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(spec.empty_text),
-            )
+            scroller
+                .p_1()
+                .pr(crate::ui::rem_px(SCROLLBAR_GUTTER))
+                .child(
+                    div()
+                        .px_3()
+                        .py_4()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(spec.empty_text),
+                )
         } else {
             match PALETTE_LIST_RENDERER {
                 PaletteListRenderer::Legacy => scroller
@@ -630,16 +634,16 @@ impl App {
                             element,
                         })
                         .collect();
-                    scroller
-                        .pr(crate::ui::rem_px(SCROLLBAR_GUTTER))
-                        .child(super::PaletteListElement::new(
-                            SharedString::from(format!("{}-imm-list", spec.id)),
+                    scroller.pr(crate::ui::rem_px(SCROLLBAR_GUTTER)).child(
+                        super::PaletteListElement::new(
+                            SharedString::from(format!("{}-dg-list", spec.id)),
                             self.palette_scroll.clone(),
                             list_rows,
                             PANEL_LIST_PADDING * 0.5 * zoom,
                             PANEL_ITEM_HEIGHT * zoom,
                             f32::from(window.bounds().size.height) * PANEL_MAX_VIEWPORT_RATIO,
-                        ))
+                        ),
+                    )
                 }
             }
         };
@@ -920,7 +924,7 @@ impl App {
             .into_any_element()
     }
 
-    /// Keyboard reveal for the IMM list: scroll only when the selected row would
+    /// Keyboard reveal for the DG list: scroll only when the selected row would
     /// leave the viewport (one row of context), through the global smooth-scroll
     /// path. Returns `false` while the viewport is not laid out yet so the request
     /// is retried on the next render.
@@ -936,13 +940,13 @@ impl App {
             return false;
         }
         let heights: Vec<f32> = row_heights.iter().map(|h| h * zoom).collect();
-        let (tops, total) = super::palette_imm::row_tops(&heights, PANEL_LIST_PADDING * 0.5 * zoom);
+        let (tops, total) = super::palette_dg::row_tops(&heights, PANEL_LIST_PADDING * 0.5 * zoom);
         let Some((&top, &height)) = tops.get(selected).zip(heights.get(selected)) else {
             return true;
         };
         let offset = base.offset();
         let current = (-f32::from(offset.y)).max(0.0);
-        let target = crate::ui::imm::scroll::keyboard_target(
+        let target = crate::ui::dg::scroll::keyboard_target(
             top,
             height,
             viewport,

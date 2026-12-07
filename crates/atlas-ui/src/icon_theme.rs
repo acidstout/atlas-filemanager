@@ -20,13 +20,13 @@ use gpui::RenderImage;
 /// Nyquist-Shannon undersampling aliasing (jagged/chewed edges on curves).
 #[derive(Clone)]
 pub struct MultiResIcon {
-    /// 32px: for list / compact list / details / sidebar (<= 28px display)
+    /// 32px: for list / compact list / details / sidebar (<= 32px physical edge)
     pub small: Arc<RenderImage>,
-    /// 64px: for small grid thumbnails (29px .. 56px display)
+    /// 64px: for small grid thumbnails (32px < physical edge <= 64px)
     pub medium: Arc<RenderImage>,
-    /// 128px: for medium grid thumbnails (57px .. 112px display)
+    /// 128px: for medium grid thumbnails (64px < physical edge <= 128px)
     pub large: Arc<RenderImage>,
-    /// 256px: for large grid thumbnails (> 112px display)
+    /// 256px: for large grid thumbnails (> 128px physical edge)
     pub full: Arc<RenderImage>,
 }
 
@@ -46,16 +46,17 @@ fn icon_scale() -> f32 {
 }
 
 impl MultiResIcon {
-    /// Pick the closest resolution tier for the target *logical* pixel edge; the
-    /// window DPI scale converts it to physical pixels so HiDPI picks a sharper tier.
+    /// Pick a supersampled resolution tier for the target *logical* pixel edge;
+    /// the window DPI scale converts it to physical pixels and keeping at least
+    /// ~1.33× headroom keeps SVG/raster silhouettes sharp without upscaling blur.
     #[inline]
     pub fn for_size(&self, px: f32) -> Arc<RenderImage> {
         let px = px * icon_scale();
-        if px <= 32.0 {
+        if px <= 24.0 {
             self.small.clone()
-        } else if px <= 64.0 {
+        } else if px <= 48.0 {
             self.medium.clone()
-        } else if px <= 128.0 {
+        } else if px <= 96.0 {
             self.large.clone()
         } else {
             self.full.clone()

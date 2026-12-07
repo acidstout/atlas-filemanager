@@ -2,7 +2,8 @@
 //!
 //! Keyboard: name input gets focus via `overlay_focus_target` → `cloud_add_focus`.
 //! On submit, input values are synced into `AddRemoteForm` then handed to the cloud
-//! worker through `CloudAction::SubmitAddRemote`.
+//! worker through `CloudAction::SubmitAddRemote`. On Windows, SMB skips the worker
+//! and connects through the OS (`App::connect_network_share`).
 
 use crate::app::cloud::CloudAction;
 use crate::app::App;
@@ -15,6 +16,7 @@ use gpui::{
     SharedString, Window,
 };
 use gpui_component::input::InputState;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 
 /// Native text inputs owned by the add-remote dialog for the lifetime of its open state.
@@ -24,6 +26,36 @@ pub(crate) struct CloudAddInputs {
     pub port: Entity<InputState>,
     pub user: Entity<InputState>,
     pub password: Entity<InputState>,
+    /// Service whose example values the placeholders currently show.
+    placeholders_for: Option<AddRemoteKind>,
+}
+
+/// On Windows, SMB goes through the OS like File Explorer's "Map network
+/// drive" instead of rclone, so it takes a share path and needs no WinFsp.
+const fn native_smb(kind: AddRemoteKind) -> bool {
+    cfg!(windows) && matches!(kind, AddRemoteKind::Smb)
+}
+
+/// Browse/Mount explanation, wrapped so it stays near its button.
+fn access_tooltip(text: String, window: &mut Window, cx: &mut gpui::App) -> gpui::AnyView {
+    Tooltip::element(move |_, _| div().max_w(px(260.)).child(text.clone())).build(window, cx)
+}
+
+/// Example host, port and username for each service.
+fn placeholders(kind: AddRemoteKind) -> (String, &'static str, String) {
+    let host = rust_i18n::t!("cloud_field_host").to_string();
+    let user = rust_i18n::t!("cloud_field_user").to_string();
+    match kind {
+        AddRemoteKind::Smb if native_smb(kind) => (
+            r"\\nas\media".to_string(),
+            "",
+            rust_i18n::t!("cloud_field_user_optional").to_string(),
+        ),
+        AddRemoteKind::Smb => (host, "445", user),
+        AddRemoteKind::Ftp => (host, "21", user),
+        AddRemoteKind::WebDav => (host, "80", user),
+        _ => (host, "22", user),
+    }
 }
 
 impl App {
@@ -54,15 +86,30 @@ impl App {
                     rust_i18n::t!("cloud_field_user").as_ref(),
                     "",
                 ),
-                password: crate::ui::text_input::single_line(
-                    window,
-                    cx,
-                    rust_i18n::t!("cloud_field_password").as_ref(),
-                    "",
-                ),
+                password: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(rust_i18n::t!("cloud_field_password").to_string())
+                        .masked(true)
+                }),
+                placeholders_for: None,
             });
         }
-        self.cloud_add_inputs.as_ref().unwrap().name.clone()
+        let kind = self.state.cloud.add_form.kind;
+        let inputs = self.cloud_add_inputs.as_mut().unwrap();
+        if inputs.placeholders_for != Some(kind) {
+            inputs.placeholders_for = Some(kind);
+            let (host, port, user) = placeholders(kind);
+            inputs
+                .host
+                .update(cx, |input, cx| input.set_placeholder(host, window, cx));
+            inputs
+                .port
+                .update(cx, |input, cx| input.set_placeholder(port, window, cx));
+            inputs
+                .user
+                .update(cx, |input, cx| input.set_placeholder(user, window, cx));
+        }
+        inputs.name.clone()
     }
 
     /// Focus handle for `overlay_focus_target` — focuses the name field.
@@ -71,18 +118,32 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> FocusHandle {
-        self.cloud_add_name_input(window, cx)
-            .read(cx)
-            .focus_handle(cx)
+        let name = self.cloud_add_name_input(window, cx);
+        // Keep whichever field the user clicked: sync_overlay_focus runs every
+        // frame, so always answering "name" would steal focus from the others.
+        if let Some(inputs) = &self.cloud_add_inputs {
+            for input in [&inputs.host, &inputs.port, &inputs.user, &inputs.password] {
+                let handle = input.read(cx).focus_handle(cx);
+                if handle.is_focused(window) {
+                    return handle;
+                }
+            }
+        }
+        name.read(cx).focus_handle(cx)
     }
 
-    fn close_add_cloud(&mut self) {
+    pub(crate) fn close_add_cloud(&mut self) {
         self.state.cloud.show_add_dialog = false;
+        // A share connection still in flight is dropped when it answers.
+        self.state.cloud.share_connecting = false;
         self.cloud_add_inputs = None;
         self.state.cloud.last_error = None;
     }
 
     fn submit_add_cloud(&mut self, cx: &mut Context<Self>) {
+        if self.state.cloud.share_connecting {
+            return;
+        }
         if let Some(ref inputs) = self.cloud_add_inputs {
             self.state.cloud.add_form.name = inputs.name.read(cx).value().to_string();
             self.state.cloud.add_form.host = inputs.host.read(cx).value().to_string();
@@ -90,8 +151,16 @@ impl App {
             self.state.cloud.add_form.user = inputs.user.read(cx).value().to_string();
             self.state.cloud.add_form.password = inputs.password.read(cx).value().to_string();
         }
-        self.cloud_add_inputs = None;
+        #[cfg(windows)]
+        if native_smb(self.state.cloud.add_form.kind) {
+            self.connect_network_share(cx);
+            return;
+        }
         self.handle_cloud_action(CloudAction::SubmitAddRemote);
+        // Keep what the user typed while a validation error is shown.
+        if !self.state.cloud.show_add_dialog {
+            self.cloud_add_inputs = None;
+        }
     }
 
     pub(crate) fn render_add_cloud(
@@ -124,8 +193,15 @@ impl App {
 
         let kind = self.state.cloud.add_form.kind;
         let is_oauth = kind.is_oauth();
+        let native_smb = native_smb(kind);
         let access = self.state.cloud.add_form.access;
-        let rclone_progress = self.state.cloud.rclone_progress;
+        // Shares opened through Windows never wait for rclone.
+        let rclone_progress = self
+            .state
+            .cloud
+            .rclone_progress
+            .filter(|_| !native_smb);
+        let connecting = self.state.cloud.share_connecting;
         let last_error = self.state.cloud.last_error.clone();
 
         // ── Service picker ─────────────────────────────────────────────────────
@@ -243,6 +319,11 @@ impl App {
                         .child(div().text_xs().text_color(muted).child(label))
                         .child(crate::ui::text_input::bordered(input))
                 };
+                let host_label = if native_smb {
+                    rust_i18n::t!("cloud_field_share")
+                } else {
+                    rust_i18n::t!("cloud_field_host")
+                };
                 // Host + Port side by side, then user, then password
                 Some(
                     v_flex()
@@ -259,24 +340,33 @@ impl App {
                                         .flex_1()
                                         .gap_0p5()
                                         .child(
-                                            div().text_xs().text_color(muted).child(
-                                                rust_i18n::t!("cloud_field_host").to_string(),
-                                            ),
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(host_label.to_string()),
                                         )
                                         .child(crate::ui::text_input::bordered(&host_input)),
                                 )
-                                .child(
-                                    v_flex()
-                                        .w(px(72.))
-                                        .gap_0p5()
-                                        .child(
-                                            div().text_xs().text_color(muted).child(
+                                .when(!native_smb, |row| {
+                                    row.child(
+                                        v_flex()
+                                            .w(px(72.))
+                                            .gap_0p5()
+                                            .child(div().text_xs().text_color(muted).child(
                                                 rust_i18n::t!("cloud_field_port").to_string(),
-                                            ),
-                                        )
-                                        .child(crate::ui::text_input::bordered(&port_input)),
-                                ),
+                                            ))
+                                            .child(crate::ui::text_input::bordered(&port_input)),
+                                    )
+                                }),
                         )
+                        .when(native_smb, |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(rust_i18n::t!("cloud_share_hint").to_string()),
+                            )
+                        })
                         .child(field(
                             rust_i18n::t!("cloud_field_user").to_string(),
                             &user_input,
@@ -308,7 +398,7 @@ impl App {
         };
 
         // ── Access mode toggle (only for non-OAuth) ────────────────────────────
-        let access_toggle: Option<AnyElement> = if !is_oauth {
+        let access_toggle: Option<AnyElement> = if !is_oauth && !native_smb {
             let view_br = view.clone();
             let view_mt = view.clone();
             let browse_sel = access == AccessKind::Access;
@@ -342,6 +432,9 @@ impl App {
                                             .hover(|h| h.border_color(accent.opacity(0.5)))
                                     })
                                     .child(rust_i18n::t!("cloud_access_browse").to_string())
+                                    .tooltip(|window, cx| {
+                                        access_tooltip(rust_i18n::t!("cloud_access_browse_tip").to_string(), window, cx)
+                                    })
                                     .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
                                         view_br.update(cx, |this, cx| {
                                             this.state.cloud.add_form.access = AccessKind::Access;
@@ -367,6 +460,9 @@ impl App {
                                             .hover(|h| h.border_color(accent.opacity(0.5)))
                                     })
                                     .child(rust_i18n::t!("cloud_access_mount").to_string())
+                                    .tooltip(|window, cx| {
+                                        access_tooltip(rust_i18n::t!("cloud_access_mount_tip").to_string(), window, cx)
+                                    })
                                     .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
                                         view_mt.update(cx, |this, cx| {
                                             this.state.cloud.add_form.access = AccessKind::Mount;
@@ -384,7 +480,12 @@ impl App {
         // ── Buttons ────────────────────────────────────────────────────────────
         let cancel_view = view.clone();
         let submit_view = view.clone();
-        let busy = rclone_progress.is_some();
+        let busy = rclone_progress.is_some() || connecting;
+        let connect_label = if connecting {
+            rust_i18n::t!("cloud_connecting")
+        } else {
+            rust_i18n::t!("cloud_connect")
+        };
         let buttons = h_flex()
             .justify_end()
             .gap_2()
@@ -421,7 +522,7 @@ impl App {
                     .text_sm()
                     .when(busy, |d| d.opacity(0.5))
                     .when(!busy, |d| d.hover(|h| h.opacity(0.85)))
-                    .child(rust_i18n::t!("cloud_connect").to_string())
+                    .child(connect_label.to_string())
                     .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
                         if !busy {
                             submit_view.update(cx, |this, cx| {
@@ -467,7 +568,8 @@ impl App {
                     .child(rust_i18n::t!("cloud_add_title").to_string()),
             )
             .child(service_picker)
-            .child(native_hint)
+            // The desktop-app tip is about cloud services, not network shares.
+            .when(!native_smb, |panel| panel.child(native_hint))
             .children(oauth_name)
             .children(fields)
             .children(access_toggle)

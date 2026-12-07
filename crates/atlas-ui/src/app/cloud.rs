@@ -26,6 +26,17 @@ fn parse_remote_sentinel(dest: &std::path::Path) -> Option<(String, String)> {
     }
 }
 
+/// rclone's SMB backend takes a bare server and lists its shares at the root,
+/// so `\\nas\media` or `smb://nas/media` pasted into Host becomes `nas`.
+fn smb_server(host: &str) -> String {
+    use atlas_model::network_share::{parse_share_path, server_of, ShareParseError};
+    match parse_share_path(host) {
+        Ok(path) => server_of(&path).to_string(),
+        Err(ShareParseError::MissingShare { server }) => server,
+        Err(_) => host.to_string(),
+    }
+}
+
 /// Build the sentinel `PathBuf` for a remote directory (inverse of
 /// [`parse_remote_sentinel`]). Lets drop/transfer call sites express "this dest
 /// is a remote dir" through the ordinary `PathBuf` plumbing.
@@ -65,36 +76,56 @@ pub enum CloudAction {
 }
 
 impl App {
-    pub(crate) fn drop_cloud_files(&mut self, drag: &crate::ui::root::DraggedCloudFiles,
-        position: gpui::Point<gpui::Pixels>, shift: bool) {
-        let destination = self.drag_hover_drop_command_at(f32::from(position.x), f32::from(position.y));
+    pub(crate) fn drop_cloud_files(
+        &mut self,
+        drag: &crate::ui::root::DraggedCloudFiles,
+        position: gpui::Point<gpui::Pixels>,
+        shift: bool,
+    ) {
+        let destination =
+            self.drag_hover_drop_command_at(f32::from(position.x), f32::from(position.y));
         let accepted = if shift {
             self.toast_error(rust_i18n::t!("cloud_drag_copy_only").into_owned());
             false
-        } else if let Some(crate::ui::drag_hover::DragHoverDropCommand::TransferTo(destination)) = destination {
+        } else if let Some(crate::ui::drag_hover::DragHoverDropCommand::TransferTo(destination)) =
+            destination
+        {
             self.copy_cloud_files_to(drag, &destination)
         } else {
             self.toast_error(rust_i18n::t!("dnd_intent_blocked").into_owned());
             false
         };
-        if accepted { self.mark_drag_committed(); }
-        else { self.drag_hover_external_left(); }
+        if accepted {
+            self.mark_drag_committed();
+        } else {
+            self.drag_hover_external_left();
+        }
         self.drag_hover.clear();
     }
 
-    pub(crate) fn copy_cloud_files_to(&mut self, drag: &crate::ui::root::DraggedCloudFiles, destination: &std::path::Path) -> bool {
+    pub(crate) fn copy_cloud_files_to(
+        &mut self,
+        drag: &crate::ui::root::DraggedCloudFiles,
+        destination: &std::path::Path,
+    ) -> bool {
         if let Some((destination_id, base)) = parse_remote_sentinel(destination) {
-            if drag.account == destination_id && drag.paths.iter().any(|path| {
-                let path = path.to_string_lossy();
-                base == path || base.starts_with(&format!("{path}/"))
-            }) {
+            if drag.account == destination_id
+                && drag.paths.iter().any(|path| {
+                    let path = path.to_string_lossy();
+                    base == path || base.starts_with(&format!("{path}/"))
+                })
+            {
                 self.toast_error(rust_i18n::t!("dnd_intent_blocked").into_owned());
                 return false;
             }
             for path in &drag.paths {
                 let source = path.to_string_lossy().into_owned();
                 let name = atlas_model::remote_path::file_name(&source);
-                if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+                if name.is_empty()
+                    || name == "."
+                    || name == ".."
+                    || name.contains(['/', '\\', '\0'])
+                {
                     self.toast_error(rust_i18n::t!("cloud_invalid_local_name").into_owned());
                     return false;
                 }
@@ -102,21 +133,41 @@ impl App {
             for path in &drag.paths {
                 let source = path.to_string_lossy().into_owned();
                 let name = atlas_model::remote_path::file_name(&source);
-                let target = if base.is_empty() { name.clone() } else { format!("{base}/{name}") };
-                let _ = self.cloud_tx.send(CloudCmd::EnqueueRemoteCopy { source_id: drag.account.clone(), source,
-                    destination_id: destination_id.clone(), destination: target, label: name });
+                let target = if base.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{base}/{name}")
+                };
+                let _ = self.cloud_tx.send(CloudCmd::EnqueueRemoteCopy {
+                    source_id: drag.account.clone(),
+                    source,
+                    destination_id: destination_id.clone(),
+                    destination: target,
+                    label: name,
+                });
             }
         } else {
-            if !destination.is_absolute() { return false; }
-            if drag.paths.iter().any(|path| !atlas_model::remote_path::safe_local_name(&atlas_model::remote_path::file_name(&path.to_string_lossy()))) {
+            if !destination.is_absolute() {
+                return false;
+            }
+            if drag.paths.iter().any(|path| {
+                !atlas_model::remote_path::safe_local_name(&atlas_model::remote_path::file_name(
+                    &path.to_string_lossy(),
+                ))
+            }) {
                 self.toast_error(rust_i18n::t!("cloud_invalid_local_name").into_owned());
                 return false;
             }
             for path in &drag.paths {
                 let remote_path = path.to_string_lossy().into_owned();
                 let name = atlas_model::remote_path::file_name(&remote_path);
-                let _ = self.cloud_tx.send(CloudCmd::EnqueueDownload { id: drag.account.clone(), remote_path,
-                    local_path: destination.join(&name), label: name, open_on_done: false });
+                let _ = self.cloud_tx.send(CloudCmd::EnqueueDownload {
+                    id: drag.account.clone(),
+                    remote_path,
+                    local_path: destination.join(&name),
+                    label: name,
+                    open_on_done: false,
+                });
             }
         }
         self.state.cloud.show_transfers = true;
@@ -126,21 +177,39 @@ impl App {
     pub(crate) fn cloud_drop_label(&self, destination: &std::path::Path) -> String {
         match parse_remote_sentinel(destination) {
             Some((id, path)) => {
-                let account = self.state.cloud.remotes.iter().find(|remote| remote.id == id).map_or(id.as_str(), |remote| remote.name.as_str());
+                let account = self
+                    .state
+                    .cloud
+                    .remotes
+                    .iter()
+                    .find(|remote| remote.id == id)
+                    .map_or(id.as_str(), |remote| remote.name.as_str());
                 format!("{account} / {}", atlas_model::remote_path::display(&path))
             }
             None => destination.display().to_string(),
         }
     }
 
-    pub(crate) fn cloud_drag_destination_allowed(&self, drag: &crate::ui::root::DraggedCloudFiles,
-        command: &crate::ui::drag_hover::DragHoverDropCommand, shift: bool) -> bool {
-        let crate::ui::drag_hover::DragHoverDropCommand::TransferTo(destination) = command else { return false; };
-        if shift { return false; }
+    pub(crate) fn cloud_drag_destination_allowed(
+        &self,
+        drag: &crate::ui::root::DraggedCloudFiles,
+        command: &crate::ui::drag_hover::DragHoverDropCommand,
+        shift: bool,
+    ) -> bool {
+        let crate::ui::drag_hover::DragHoverDropCommand::TransferTo(destination) = command else {
+            return false;
+        };
+        if shift {
+            return false;
+        }
         match parse_remote_sentinel(destination) {
-            Some((id, base)) => !(id == drag.account && drag.paths.iter().any(|path| {
-                let path = path.to_string_lossy(); base == path || base.starts_with(&format!("{path}/"))
-            })),
+            Some((id, base)) => {
+                !(id == drag.account
+                    && drag.paths.iter().any(|path| {
+                        let path = path.to_string_lossy();
+                        base == path || base.starts_with(&format!("{path}/"))
+                    }))
+            }
             None => destination.is_absolute(),
         }
     }
@@ -148,13 +217,22 @@ impl App {
     /// Hydrate one remote selection through the bounded provider preview queue.
     pub(crate) fn load_cloud_preview_for_selection(&mut self) -> bool {
         let tile = self.state.focused_tile;
-        let Some(Location::Remote { id, .. }) = self.tab_data_for(tile).map(|tab| tab.location.clone()) else {
+        let Some(Location::Remote { id, .. }) =
+            self.tab_data_for(tile).map(|tab| tab.location.clone())
+        else {
             return false;
         };
         let entry = self.state.tab_states.get(&tile).and_then(|state| {
             let view = &self.tab_data_for(tile)?.view_mode;
             let selected = state.selected_entries(view);
-            (selected.len() == 1).then(|| (state.last_nav_op_id, selected[0].path(), selected[0].size(), selected[0].kind() == atlas_model::file_entry::FileKind::Dir))
+            (selected.len() == 1).then(|| {
+                (
+                    state.last_nav_op_id,
+                    selected[0].path(),
+                    selected[0].size(),
+                    selected[0].kind() == atlas_model::file_entry::FileKind::Dir,
+                )
+            })
         });
         let Some((op_id, path, size, is_dir)) = entry else {
             self.state.clear_preview(tile);
@@ -168,7 +246,12 @@ impl App {
             self.preview_editor = None;
             self.state.preview.paths.insert(tile, key.clone());
             let _ = self.cloud_tx.send(CloudCmd::PreviewRemote {
-                tab: tile, id, path: path.to_string_lossy().into_owned(), key, size, is_dir,
+                tab: tile,
+                id,
+                path: path.to_string_lossy().into_owned(),
+                key,
+                size,
+                is_dir,
             });
         }
         true
@@ -288,7 +371,7 @@ impl App {
                 }
             }
             AddRemoteKind::Smb => RemoteKind::Smb {
-                host: host.clone(),
+                host: smb_server(&host),
                 port: form.port.trim().parse().unwrap_or(445),
                 user,
             },
@@ -324,6 +407,158 @@ impl App {
             secret: form.password,
         });
         self.state.cloud.show_add_dialog = false;
+    }
+
+    /// Windows: open an SMB share the way File Explorer's "Map network drive"
+    /// does (no rclone, no WinFsp), then list it under Network and open it. The
+    /// dialog stays open with its fields until Windows answers.
+    #[cfg(windows)]
+    pub(crate) fn connect_network_share(&mut self, cx: &mut gpui::Context<Self>) {
+        use atlas_model::network_share::{
+            default_share_name, parse_share_path, server_of, ShareParseError,
+        };
+        let form = self.state.cloud.add_form.clone();
+        let path = match parse_share_path(&form.host) {
+            Ok(path) => path,
+            Err(error) => {
+                self.state.cloud.last_error = Some(match error {
+                    ShareParseError::Empty => rust_i18n::t!("cloud_share_err_empty").into(),
+                    ShareParseError::MissingShare { server } => {
+                        rust_i18n::t!("cloud_share_err_missing_share", server = server).into()
+                    }
+                    ShareParseError::NotNetwork => {
+                        rust_i18n::t!("cloud_share_err_not_network").into()
+                    }
+                });
+                return;
+            }
+        };
+        if self
+            .state
+            .cloud
+            .network_shares
+            .iter()
+            .any(|share| share.path.eq_ignore_ascii_case(&path))
+        {
+            self.open_added_network_share(&path);
+            return;
+        }
+        let name = match form.name.trim() {
+            "" => default_share_name(&path).to_string(),
+            name => name.to_string(),
+        };
+        let server = server_of(&path).to_string();
+        let user = form.user.trim().to_string();
+        let password = form.password;
+        self.state.cloud.share_connecting = true;
+        self.state.cloud.last_error = None;
+        let (tx, rx) = flume::bounded(1);
+        let target = path.clone();
+        // Windows can take tens of seconds to give up on an unreachable server.
+        std::thread::spawn(move || {
+            let _ = tx.send(atlas_win_space::network_share::connect(
+                &target, &server, &user, &password,
+            ));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv_async().await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.network_share_connected(name, path, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(windows)]
+    fn network_share_connected(
+        &mut self,
+        name: String,
+        path: String,
+        result: Result<
+            atlas_win_space::network_share::Connected,
+            atlas_win_space::network_share::ShareError,
+        >,
+    ) {
+        use atlas_win_space::network_share::ShareErrorKind;
+        // The dialog was closed while Windows was still answering.
+        if !std::mem::take(&mut self.state.cloud.share_connecting) {
+            return;
+        }
+        match result {
+            Ok(connected) => {
+                self.state
+                    .cloud
+                    .network_shares
+                    .push(atlas_model::network_share::NetworkShare {
+                        name,
+                        path: path.clone(),
+                        saved_credential: connected.saved_credential,
+                    });
+                atlas_core::util::config::save_network_shares(&self.state.cloud.network_shares);
+                self.open_added_network_share(&path);
+            }
+            Err(error) => {
+                let server = atlas_model::network_share::server_of(&path);
+                self.state.cloud.last_error = Some(match error.kind {
+                    ShareErrorKind::Unreachable => {
+                        rust_i18n::t!("cloud_share_err_unreachable", server = server).into()
+                    }
+                    ShareErrorKind::NoSuchShare => {
+                        rust_i18n::t!("cloud_share_err_no_share", server = server).into()
+                    }
+                    ShareErrorKind::SignIn => rust_i18n::t!("cloud_share_err_sign_in").into(),
+                    ShareErrorKind::AccessDenied => {
+                        rust_i18n::t!("cloud_share_err_denied").into()
+                    }
+                    ShareErrorKind::OtherAccount => {
+                        rust_i18n::t!("cloud_share_err_other_account", server = server).into()
+                    }
+                    ShareErrorKind::NoNetwork => {
+                        rust_i18n::t!("cloud_share_err_no_network").into()
+                    }
+                    ShareErrorKind::Other => error.message,
+                });
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn open_added_network_share(&mut self, path: &str) {
+        self.close_add_cloud();
+        let tile = self.state.focused_tile;
+        self.navigate(tile, PathBuf::from(path));
+    }
+
+    /// Forget a network share; Windows drops the session and, once no share of
+    /// that server is left, the sign-in Atlas saved for it.
+    pub(crate) fn remove_network_share(&mut self, path: &str) {
+        let shares = &mut self.state.cloud.network_shares;
+        let Some(index) = shares
+            .iter()
+            .position(|share| share.path.eq_ignore_ascii_case(path))
+        else {
+            return;
+        };
+        let share = shares.remove(index);
+        atlas_core::util::config::save_network_shares(shares);
+        #[cfg(windows)]
+        {
+            let forget = share.saved_credential
+                && !shares
+                    .iter()
+                    .any(|other| other.server().eq_ignore_ascii_case(share.server()));
+            std::thread::spawn(move || {
+                atlas_win_space::network_share::disconnect(&share.path);
+                if forget {
+                    atlas_win_space::network_share::forget_credential(share.server());
+                }
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = share;
     }
 
     /// Derive a unique rclone remote name (alphanumerics + `-_`) from a label.
@@ -368,16 +603,24 @@ impl App {
 
     /// Re-list a remote tab at `path` (Access-mode directory descent).
     pub(crate) fn navigate_remote(&mut self, tab_id: TileId, id: RemoteId, path: String) {
-        self.navigate_to(tab_id, Location::Remote { id, path }, super::nav::NavKind::Push);
+        self.navigate_to(
+            tab_id,
+            Location::Remote { id, path },
+            super::nav::NavKind::Push,
+        );
     }
 
     /// Ask the worker to list a remote dir; the answer comes back as `DirListed`.
     pub(crate) fn spawn_list_remote(&mut self, tab_id: TileId, id: RemoteId, path: String) {
         if let Some(Tile::Pane(pane)) = self.state.pane_tree.tiles.get_mut(tab_id) {
-            if matches!(pane.view_mode, ViewMode::Miller | ViewMode::Tree) { pane.view_mode = ViewMode::Details; }
+            if matches!(pane.view_mode, ViewMode::Miller | ViewMode::Tree) {
+                pane.view_mode = ViewMode::Details;
+            }
         }
-        let (sort_col, sort_dir, folder_order) = self.tab_data_for(tab_id)
-            .map(|tab| (tab.sort_col.clone(), tab.sort_dir.clone(), tab.folder_order)).unwrap_or_default();
+        let (sort_col, sort_dir, folder_order) = self
+            .tab_data_for(tab_id)
+            .map(|tab| (tab.sort_col.clone(), tab.sort_dir.clone(), tab.folder_order))
+            .unwrap_or_default();
         let op_id = self.state.next_op_id();
         let ts = self.state.tab_states.entry(tab_id).or_default();
         ts.load_state = LoadState::Loading;
@@ -387,7 +630,9 @@ impl App {
             op_id,
             id,
             path,
-            sort_col, sort_dir, folder_order,
+            sort_col,
+            sort_dir,
+            folder_order,
         });
     }
 
@@ -588,12 +833,21 @@ impl App {
 
         if !entries.is_empty() {
             if is_move {
-                let _ = self.cloud_tx.send(CloudCmd::CopyRemoteEntries { id: src_id, entries, is_move, parent: dst_path });
+                let _ = self.cloud_tx.send(CloudCmd::CopyRemoteEntries {
+                    id: src_id,
+                    entries,
+                    is_move,
+                    parent: dst_path,
+                });
             } else {
                 for (source, destination, _) in entries {
                     let label = atlas_model::remote_path::file_name(&source);
                     let _ = self.cloud_tx.send(CloudCmd::EnqueueRemoteCopy {
-                        source_id: src_id.clone(), source, destination_id: dst_id.clone(), destination, label,
+                        source_id: src_id.clone(),
+                        source,
+                        destination_id: dst_id.clone(),
+                        destination,
+                        label,
                     });
                 }
                 self.state.cloud.show_transfers = true;
@@ -613,7 +867,11 @@ impl App {
         else {
             return false;
         };
-        let generation = self.state.tab_states.get(&tile).map_or(0, |state| state.last_nav_op_id);
+        let generation = self
+            .state
+            .tab_states
+            .get(&tile)
+            .map_or(0, |state| state.last_nav_op_id);
         for path in paths {
             let remote_path = path.to_string_lossy().into_owned();
             let name = atlas_model::remote_path::file_name(&remote_path);
@@ -639,7 +897,9 @@ impl App {
     /// Apply a cloud-related `BgResult` to `CloudState`.
     pub(crate) fn handle_cloud_bg(&mut self, result: BgResult) {
         match result {
-            BgResult::CloudProviderStopped { uninstall, result } => self.complete_cloud_shutdown(uninstall, result),
+            BgResult::CloudProviderStopped { uninstall, result } => {
+                self.complete_cloud_shutdown(uninstall, result)
+            }
             BgResult::CloudRcloneProgress { done, total } => {
                 self.state.cloud.rclone_progress = Some((done, total));
             }
@@ -647,18 +907,35 @@ impl App {
                 self.state.cloud.ready = true;
                 self.state.cloud.rclone_progress = None;
                 self.state.cloud.last_error = None;
-                let restored = self.state.all_pane_tile_ids().into_iter().filter_map(|tile| {
-                    if self.state.tab_states.get(&tile).is_some_and(|state| state.load_state != LoadState::NotLoaded) { return None; }
-                    match self.tab_data_for(tile)?.location.clone() {
-                        Location::Remote { id, path } => Some((tile, id, path)),
-                        _ => None,
-                    }
-                }).collect::<Vec<_>>();
+                let restored = self
+                    .state
+                    .all_pane_tile_ids()
+                    .into_iter()
+                    .filter_map(|tile| {
+                        if self
+                            .state
+                            .tab_states
+                            .get(&tile)
+                            .is_some_and(|state| state.load_state != LoadState::NotLoaded)
+                        {
+                            return None;
+                        }
+                        match self.tab_data_for(tile)?.location.clone() {
+                            Location::Remote { id, path } => Some((tile, id, path)),
+                            _ => None,
+                        }
+                    })
+                    .collect::<Vec<_>>();
                 for (tile, id, path) in restored {
-                    let legacy_drive = self.state.cloud.remotes.iter().any(|remote| remote.id == id && matches!(remote.kind, RemoteKind::GoogleDrive))
-                        && !path.is_empty() && atlas_model::remote_path::last(&path).is_none();
-                    if legacy_drive { self.navigate_remote(tile, id, String::new()); }
-                    else { self.spawn_list_remote(tile, id, path); }
+                    let legacy_drive = self.state.cloud.remotes.iter().any(|remote| {
+                        remote.id == id && matches!(remote.kind, RemoteKind::GoogleDrive)
+                    }) && !path.is_empty()
+                        && atlas_model::remote_path::last(&path).is_none();
+                    if legacy_drive {
+                        self.navigate_remote(tile, id, String::new());
+                    } else {
+                        self.spawn_list_remote(tile, id, path);
+                    }
                 }
             }
             BgResult::CloudError(e) => {
@@ -693,15 +970,19 @@ impl App {
                 let mount_path = match &status {
                     RemoteStatus::Mounted(p) => Some(p.clone()),
                     RemoteStatus::Error(e) => {
+                        self.state.cloud.navigate_on_mount.remove(&id);
                         let msg = format!("{id}: {e}");
                         self.state.cloud.last_error = Some(msg.clone());
                         self.toast_error(msg);
                         None
                     }
                     RemoteStatus::BrowseFallback(reason) => {
-                        // Informational: not an error, just a capability downgrade.
-                        let msg = format!("{id}: {reason}");
-                        self.toast_info(msg);
+                        // A capability downgrade the sidebar already shows. Only a
+                        // mount the user asked for gets a toast; auto-mount at
+                        // startup must not announce it on every launch.
+                        if self.state.cloud.navigate_on_mount.remove(&id) {
+                            self.toast_info(format!("{id}: {reason}"));
+                        }
                         None
                     }
                     _ => None,
@@ -748,11 +1029,18 @@ impl App {
                 }
             }
             BgResult::TransferUpdate(snapshot) => {
-                let completed = snapshot.iter().filter(|transfer| {
-                    transfer.kind == atlas_model::cloud_model::TransferKind::Upload
-                        && transfer.state == atlas_model::cloud_model::TransferState::Done
-                        && !self.state.cloud.transfers.iter().any(|old| old.id == transfer.id && old.state == atlas_model::cloud_model::TransferState::Done)
-                }).map(|transfer| transfer.local_path.clone()).collect::<Vec<_>>();
+                let completed = snapshot
+                    .iter()
+                    .filter(|transfer| {
+                        transfer.kind == atlas_model::cloud_model::TransferKind::Upload
+                            && transfer.state == atlas_model::cloud_model::TransferState::Done
+                            && !self.state.cloud.transfers.iter().any(|old| {
+                                old.id == transfer.id
+                                    && old.state == atlas_model::cloud_model::TransferState::Done
+                            })
+                    })
+                    .map(|transfer| transfer.local_path.clone())
+                    .collect::<Vec<_>>();
                 self.consume_completed_staged_paths(&completed);
                 let any_active = snapshot.iter().any(|t| !t.state.is_terminal());
                 self.state.cloud.transfers = snapshot;
@@ -783,6 +1071,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smb_host_accepts_share_paths() {
+        assert_eq!(smb_server(r"\\nas\media"), "nas");
+        assert_eq!(smb_server("smb://192.168.1.20/photos"), "192.168.1.20");
+        assert_eq!(smb_server(r"\\nas"), "nas");
+        assert_eq!(smb_server("nas.local"), "nas.local");
+    }
 
     #[test]
     fn remote_sentinel_round_trips() {

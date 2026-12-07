@@ -22,7 +22,7 @@ use std::{sync::atomic::Ordering, time::Instant};
 impl App {
     #[inline(never)]
     pub(crate) fn render_private_session_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let mount = self.vault_mount.as_ref()?;
             Some(
@@ -66,7 +66,7 @@ impl App {
                     .into_any_element(),
             )
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = cx;
             None
@@ -501,14 +501,18 @@ impl App {
                 || error.starts_with("WinFsp: ")
         }) {
             body = body.child(
-                div().text_size(s(12.)).text_color(muted)
+                div()
+                    .text_size(s(12.))
+                    .text_color(muted)
                     .child(rust_i18n::t!("vault_driver_external_instructions").to_string()),
             );
             body = body.child(
                 Button::new("vault-winfsp-license")
                     .ghost()
                     .label("WinFsp — license and source")
-                    .on_click(cx.listener(|_this, _, _, cx| cx.open_url("https://github.com/winfsp/winfsp/blob/v2.1/License.txt"))),
+                    .on_click(cx.listener(|_this, _, _, cx| {
+                        cx.open_url("https://github.com/winfsp/winfsp/blob/v2.1/License.txt")
+                    })),
             );
             body = body.child(
                 Button::new("vault-install-driver")

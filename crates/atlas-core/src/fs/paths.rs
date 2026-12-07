@@ -74,48 +74,75 @@ static WSL_ROOT_CACHE: OnceLock<Arc<Mutex<Option<(Instant, Vec<PathBuf>, bool)>>
     OnceLock::new();
 
 #[cfg(windows)]
+fn spawn_wsl_roots_refresh(
+    cache_arc: Arc<Mutex<Option<(Instant, Vec<PathBuf>, bool)>>>,
+    on_done: Option<Box<dyn FnOnce() + Send + 'static>>,
+) {
+    std::thread::spawn(move || {
+        let new_roots = list_wsl_roots_unc()
+            .into_iter()
+            .chain(list_wsl_roots_command())
+            .fold(Vec::new(), |mut roots, path| {
+                if !roots.contains(&path) {
+                    roots.push(path);
+                }
+                roots
+            });
+        let mut c = cache_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *c = Some((Instant::now(), new_roots, false));
+        if let Some(wake) = on_done {
+            wake();
+        }
+    });
+}
+
+/// Start discovering WSL distros on a background thread without blocking UI startup.
+#[cfg(windows)]
+pub fn warm_wsl_roots(on_done: impl FnOnce() + Send + 'static) {
+    let cache_arc = WSL_ROOT_CACHE
+        .get_or_init(|| Arc::new(Mutex::new(None)))
+        .clone();
+    let mut cache = cache_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.is_some() {
+        return;
+    }
+    *cache = Some((Instant::now(), Vec::new(), true));
+    drop(cache);
+    spawn_wsl_roots_refresh(cache_arc, Some(Box::new(on_done)));
+}
+
+#[cfg(not(windows))]
+pub fn warm_wsl_roots(_on_done: impl FnOnce() + Send + 'static) {}
+
+#[cfg(windows)]
 pub fn list_wsl_roots() -> Vec<PathBuf> {
     let cache_arc = WSL_ROOT_CACHE
         .get_or_init(|| Arc::new(Mutex::new(None)))
         .clone();
-    let mut cache = cache_arc.lock().unwrap();
+    let mut cache = cache_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     if let Some((last_update, roots, is_updating)) = &mut *cache {
-        if last_update.elapsed() < WSL_CACHE_TTL {
+        if last_update.elapsed() < WSL_CACHE_TTL || *is_updating {
             return roots.clone();
         }
-        if !*is_updating {
-            *is_updating = true;
-            let cache_clone = cache_arc.clone();
-            std::thread::spawn(move || {
-                let new_roots = list_wsl_roots_unc()
-                    .into_iter()
-                    .chain(list_wsl_roots_command())
-                    .fold(Vec::new(), |mut roots, path| {
-                        if !roots.contains(&path) {
-                            roots.push(path);
-                        }
-                        roots
-                    });
-                if let Ok(mut c) = cache_clone.lock() {
-                    *c = Some((Instant::now(), new_roots, false));
-                }
-            });
-        }
-        return roots.clone();
+        *is_updating = true;
+        let snapshot = roots.clone();
+        drop(cache);
+        spawn_wsl_roots_refresh(cache_arc, None);
+        return snapshot;
     }
 
-    let roots = list_wsl_roots_unc()
-        .into_iter()
-        .chain(list_wsl_roots_command())
-        .fold(Vec::new(), |mut roots, path| {
-            if !roots.contains(&path) {
-                roots.push(path);
-            }
-            roots
-        });
-    *cache = Some((Instant::now(), roots.clone(), false));
-    roots
+    // Never block the first render spawning `wsl.exe --list --quiet`.
+    *cache = Some((Instant::now(), Vec::new(), true));
+    drop(cache);
+    spawn_wsl_roots_refresh(cache_arc, None);
+    Vec::new()
 }
 
 #[cfg(windows)]
@@ -146,6 +173,11 @@ fn list_wsl_roots_command() -> Vec<PathBuf> {
     else {
         return Vec::new();
     };
+    // Windows ships a wsl.exe stub even without WSL; it prints an install hint
+    // and exits non-zero, which must not become sidebar "distros".
+    if !output.status.success() {
+        return Vec::new();
+    }
     parse_wsl_list_output(&output.stdout)
         .into_iter()
         .filter(|name| is_user_wsl_distro(name))
@@ -172,6 +204,7 @@ pub fn ensure_wsl_ready(path: &Path) -> anyhow::Result<()> {
     let cache = READY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if cache
         .lock()
+        .or_else(atlas_model::sync::recover)
         .ok()
         .and_then(|ready| ready.get(&distro.to_ascii_lowercase()).copied())
         .is_some_and(|last_ready| last_ready.elapsed() < WSL_READY_TTL)
@@ -186,7 +219,7 @@ pub fn ensure_wsl_ready(path: &Path) -> anyhow::Result<()> {
     if !status.success() {
         anyhow::bail!("WSL distro {distro} is not available");
     }
-    if let Ok(mut ready) = cache.lock() {
+    if let Some(mut ready) = cache.lock().or_else(atlas_model::sync::recover).ok() {
         ready.insert(distro.to_ascii_lowercase(), Instant::now());
     }
     Ok(())
@@ -208,10 +241,18 @@ fn parse_wsl_list_output(bytes: &[u8]) -> Vec<String> {
         String::from_utf8_lossy(bytes).replace('\0', "")
     };
     text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .map(|line| line.trim().trim_start_matches('\u{feff}'))
+        .filter(|line| is_valid_wsl_distro_name(line))
         .map(ToOwned::to_owned)
         .collect()
+}
+
+/// WSL only accepts `[A-Za-z0-9._-]` distro names; anything else is a message.
+fn is_valid_wsl_distro_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 pub fn volume_root(path: &Path) -> Option<String> {
@@ -253,8 +294,14 @@ pub fn same_volume(a: &Path, b: &Path) -> bool {
     }
     let s_a = a.to_string_lossy();
     let s_b = b.to_string_lossy();
-    let da = s_a.get(..2).filter(|s| s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':').map(|s| s.to_ascii_uppercase());
-    let db = s_b.get(..2).filter(|s| s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':').map(|s| s.to_ascii_uppercase());
+    let da = s_a
+        .get(..2)
+        .filter(|s| s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':')
+        .map(|s| s.to_ascii_uppercase());
+    let db = s_b
+        .get(..2)
+        .filter(|s| s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':')
+        .map(|s| s.to_ascii_uppercase());
     if let (Some(da), Some(db)) = (da, db) {
         if da != db {
             return false;
@@ -358,6 +405,15 @@ mod tests {
             parse_wsl_list_output(&bytes),
             vec!["Arch".to_string(), "docker-desktop".to_string()]
         );
+    }
+
+    #[test]
+    fn ignores_wsl_not_installed_message() {
+        let bytes = "Windows Subsystem for Linux is not installed. You can install by running 'wsl.exe --install'.\r\nFor more information please visit https://aka.ms/wslinstall\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert!(parse_wsl_list_output(&bytes).is_empty());
     }
 
     #[test]

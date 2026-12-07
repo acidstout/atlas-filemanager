@@ -17,7 +17,9 @@
 use crate::app::App;
 use crate::input::action::Action;
 use crate::ui::icons::{icon, AtlasIcon};
+use atlas_model::clamp::ClampLenient;
 use gpui::prelude::*;
+use gpui::AnimationExt as _;
 use gpui::ColorExt as _;
 use gpui::{
     div, px, AnyElement, Context, KeyDownEvent, MouseButton, Pixels, Point, SharedString, Window,
@@ -106,7 +108,7 @@ impl App {
             let t = cx.theme();
             (t.popover_foreground, t.muted_foreground, t.border, t.accent)
         };
-        
+
         let query = self
             .tag_picker_input
             .as_ref()
@@ -152,7 +154,7 @@ impl App {
         let ww = f32::from(win.width);
         let wh = f32::from(win.height);
         let max_h = 480.0_f32.min((wh - 72.0 * 2.0).max(140.0));
-        let panel_h = est_h.clamp(row_h + list_pad + chrome_h, max_h);
+        let panel_h = est_h.clamp_lenient(row_h + list_pad + chrome_h, max_h);
         let list_h = (panel_h - chrome_h).max(row_h + list_pad);
         let left = ax.min((ww - W - 6.0).max(6.0)).max(6.0);
         let top = ay.min((wh - panel_h - 6.0).max(6.0)).max(6.0);
@@ -168,24 +170,24 @@ impl App {
             let v = view.clone();
             rows.push(
                 tag_picker_row(index, &item, fg, muted, accent, is_selected, row_h)
-                .on_mouse_move({
-                    let v = view.clone();
-                    move |_, _, cx| {
+                    .on_mouse_move({
+                        let v = view.clone();
+                        move |_, _, cx| {
+                            v.update(cx, |this, cx| {
+                                if let Some(state) = this.tag_picker_menu.as_mut() {
+                                    state.selected = index;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let item = item.clone();
                         v.update(cx, |this, cx| {
-                            if let Some(state) = this.tag_picker_menu.as_mut() {
-                                state.selected = index;
-                                cx.notify();
-                            }
+                            this.activate_tag_picker_item(item, cx);
                         });
-                    }
-                })
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    let item = item.clone();
-                    v.update(cx, |this, cx| {
-                        this.activate_tag_picker_item(item, cx);
-                    });
-                })
-                .into_any_element(),
+                    })
+                    .into_any_element(),
             );
         }
 
@@ -247,19 +249,20 @@ impl App {
                                     .track_scroll(&self.tag_picker_scroll)
                                     .when(rows.is_empty(), |list| {
                                         list.child(
-                                            div()
-                                                .px_2()
-                                                .py_2()
-                                                .text_sm()
-                                                .text_color(muted)
-                                                .child(rust_i18n::t!("tag_picker_empty").to_string()),
+                                            div().px_2().py_2().text_sm().text_color(muted).child(
+                                                rust_i18n::t!("tag_picker_empty").to_string(),
+                                            ),
                                         )
                                     })
                                     .children(rows),
                             )
                             .vertical_scrollbar(&self.tag_picker_scroll),
                     )
-                    ,
+                    .with_animation(
+                        "tag-picker-appear",
+                        gpui_component::animation::dropdown_animation(),
+                        gpui_component::animation::dropdown_appear,
+                    ),
             )
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 if this.handle_tag_picker_key(ev, cx) {
@@ -367,12 +370,16 @@ fn tag_picker_items(
                 name: definition.name.clone(),
                 color: definition.color,
                 assigned: !paths.is_empty()
-                    && paths.iter().all(|path| cache.tags_of(path).contains(&definition.id)),
+                    && paths
+                        .iter()
+                        .all(|path| cache.tags_of(path).contains(&definition.id)),
             });
         }
     }
     if !query.is_empty() && !exact_match {
-        items.push(TagPickerItem::Create { name: query.to_string() });
+        items.push(TagPickerItem::Create {
+            name: query.to_string(),
+        });
     }
     items
 }
@@ -446,7 +453,11 @@ fn tag_picker_row(
 }
 
 fn rgb8_to_hsla([r, g, b]: [u8; 3]) -> gpui::Hsla {
-    let (r, g, b) = (f32::from(r) / 255., f32::from(g) / 255., f32::from(b) / 255.);
+    let (r, g, b) = (
+        f32::from(r) / 255.,
+        f32::from(g) / 255.,
+        f32::from(b) / 255.,
+    );
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
     let l = (max + min) / 2.;
     let d = max - min;
@@ -484,10 +495,19 @@ mod tests {
         cache.assign_local(tag, &paths[..1]);
 
         let items = tag_picker_items(&cache, "Main", &paths, "");
-        assert!(matches!(items.as_slice(), [TagPickerItem::Existing { assigned: false, .. }]));
+        assert!(matches!(
+            items.as_slice(),
+            [TagPickerItem::Existing {
+                assigned: false,
+                ..
+            }]
+        ));
         cache.assign_local(tag, &paths);
         let items = tag_picker_items(&cache, "Main", &paths, "");
-        assert!(matches!(items.as_slice(), [TagPickerItem::Existing { assigned: true, .. }]));
+        assert!(matches!(
+            items.as_slice(),
+            [TagPickerItem::Existing { assigned: true, .. }]
+        ));
     }
 
     #[test]
@@ -503,6 +523,12 @@ mod tests {
         assert!(matches!(items.last(), Some(TagPickerItem::Create { name }) if name == "Art"));
         let items = tag_picker_items(&cache, "Main", &[], "artWORKS");
         assert_eq!(items.len(), 1);
-        assert!(matches!(items[0], TagPickerItem::Existing { assigned: false, .. }));
+        assert!(matches!(
+            items[0],
+            TagPickerItem::Existing {
+                assigned: false,
+                ..
+            }
+        ));
     }
 }

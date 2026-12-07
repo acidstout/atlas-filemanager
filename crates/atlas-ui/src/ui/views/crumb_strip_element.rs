@@ -7,6 +7,7 @@ use crate::ui::surface::{
     chrome_font_size_crumbs, hit_first, line_width, paint_fill, paint_rounded, paint_theme_icon,
     shape_text, text_origin_y, Slot,
 };
+use atlas_model::clamp::ClampLenient;
 use atlas_model::location::Location;
 use atlas_model::pane::TabId;
 use gpui::ColorExt as _;
@@ -270,7 +271,7 @@ impl Element for CrumbStripElement {
             }
             let line = shape_text(&seg.label, &self.font, self.font_size, self.fg, window);
             let text_w = line_width(&line);
-            let w = (text_w + seg_pad * 2.0).clamp(28.0 * zoom, max_seg);
+            let w = (text_w + seg_pad * 2.0).clamp_lenient(28.0 * zoom, max_seg);
             // Clip trailing crumbs if overflow
             if x + w > avail_right && i + 1 < self.segments.len() {
                 // keep going with smaller; last ones matter most — simple: shrink
@@ -306,10 +307,8 @@ impl Element for CrumbStripElement {
             }
             if !targets.is_empty() {
                 app.update(_cx, |this, _| {
-                    {
-                        for target in targets {
-                            this.register_drag_hover_target(target);
-                        }
+                    for target in targets {
+                        this.register_drag_hover_target(target);
                     }
                 });
             }

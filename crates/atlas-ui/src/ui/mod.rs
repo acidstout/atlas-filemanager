@@ -23,45 +23,46 @@ pub fn rem_px_abs(n: f32, window: &gpui::Window) -> gpui::Pixels {
 
 pub mod breadcrumb_menu;
 pub mod chrome;
+pub mod chrome_dg;
 pub mod cleanup;
-pub mod chrome_imm;
-pub mod imm;
-pub(crate) mod current_bounds;
 pub(crate) mod converter;
+pub(crate) mod current_bounds;
+pub mod dg;
+pub(crate) mod dir_ring;
 pub mod dock;
 pub mod dock_host;
-pub(crate) mod dir_ring;
 pub mod drag;
 pub mod drag_hover;
 pub mod edge_autoscroll;
-pub mod file_icons;
 pub(crate) mod file_filter;
+pub mod file_icons;
 pub mod glass;
 pub mod icons;
 pub mod inspector;
+pub(crate) mod preview_delay;
+pub(crate) mod preview_image;
 #[cfg(feature = "ui-lab")]
 pub(crate) mod preview_lab;
-pub(crate) mod preview_image;
-pub(crate) mod preview_delay;
 // Historical layout fixtures; the application uses the retained preview.
-#[cfg(test)]
-mod inspector_imm;
-pub mod interactions;
 pub(crate) mod click_navigation;
+pub(crate) mod group_header;
+#[cfg(test)]
+mod inspector_dg;
+pub mod interactions;
 pub mod layout_region;
 pub(crate) mod loading_spinner;
 pub mod motion;
 pub(crate) mod operation_feedback;
-pub(crate) mod reveal;
-pub(crate) mod group_header;
 pub mod overlay_focus;
 pub mod overlays;
 pub mod palette;
 pub mod palette_host;
 pub mod pane_panel;
+pub(crate) mod reveal;
 pub mod root;
 pub mod search_shell;
 pub mod selection_checkbox;
+pub(crate) mod settings_palette;
 pub mod shell_context_menu;
 pub mod sidebar;
 pub(crate) mod sidebar_bookmarks;
@@ -70,18 +71,18 @@ pub(crate) mod sidebar_feedback;
 pub(crate) mod sidebar_ink;
 // Historical layout fixture; production uses the composed sidebar + RowInk.
 #[cfg(test)]
-mod sidebar_imm;
+mod sidebar_dg;
 pub mod size_filter_menu;
 pub mod surface;
-pub(crate) mod tab_reorder;
 pub mod syntax_provider;
+pub(crate) mod tab_reorder;
 pub mod tag_picker_menu;
 pub mod text_input;
 pub(crate) mod theme_editor;
-pub mod thumbs;
 pub(crate) mod thumbnail_cache;
+pub mod thumbs;
 pub mod tooltips;
 pub mod type_filter_menu;
-pub mod views;
 pub(crate) mod view_continuity;
+pub mod views;
 pub mod window_chrome;

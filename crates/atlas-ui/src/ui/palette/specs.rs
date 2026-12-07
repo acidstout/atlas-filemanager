@@ -22,21 +22,44 @@ const GOTO_SECTION_LIMIT: usize = 25;
 /// Per-category cap for the goto's empty-query home sections.
 const GOTO_HOME_LIMIT: usize = 8;
 
+type GotoResults = (Vec<atlas_core::search::nucleo_pool::IndexEntry>, bool);
+
 /// Results are published together once matching sources have answered. Keeping
 /// the ranked entries also freezes category order and keyboard row positions.
+///
+/// While the next keystroke's results are pending, the previous page stays on
+/// screen (`stale`) instead of blanking the list, so typing never flashes an
+/// empty panel. A scope or hidden-files change drops it: those rows would be
+/// from a different index entirely.
 #[derive(Default)]
 pub(crate) struct GotoSnapshot {
     key: Option<(String, PathBuf, bool, bool)>,
-    results: Option<(Vec<atlas_core::search::nucleo_pool::IndexEntry>, bool)>,
+    results: Option<GotoResults>,
+    stale: Option<GotoResults>,
 }
 
 impl GotoSnapshot {
     fn prepare(&mut self, query: &str, root: &std::path::Path, scoped: bool, show_hidden: bool) {
         let key = (query.to_owned(), root.to_path_buf(), scoped, show_hidden);
         if self.key.as_ref() != Some(&key) {
-            self.key = Some(key);
+            let same_scope = self
+                .key
+                .as_ref()
+                .is_some_and(|old| old.1 == key.1 && old.2 == key.2 && old.3 == key.3);
+            // Fast typing: keep the last page that was actually published.
+            self.stale = if same_scope {
+                self.results.take().or_else(|| self.stale.take())
+            } else {
+                None
+            };
             self.results = None;
+            self.key = Some(key);
         }
+    }
+
+    /// Fresh results, or the previous query's page while they are pending.
+    fn shown(&self) -> Option<&GotoResults> {
+        self.results.as_ref().or(self.stale.as_ref())
     }
 
     pub(crate) fn is_pending(&self) -> bool {
@@ -50,6 +73,7 @@ impl GotoSnapshot {
     ) {
         if self.is_pending() {
             self.results = Some((entries, files_first));
+            self.stale = None;
         }
     }
 }
@@ -82,12 +106,18 @@ impl CommandDef {
             description: description.into(),
             icon,
             action,
-            aliases: keywords.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+            aliases: keywords
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
         }
     }
 
     fn with_aliases(mut self, aliases: &[&'static str]) -> Self {
-        self.aliases.extend(aliases.iter().map(|alias| (*alias).to_owned()));
+        self.aliases
+            .extend(aliases.iter().map(|alias| (*alias).to_owned()));
         self
     }
 
@@ -132,22 +162,47 @@ impl CommandDef {
 }
 
 impl App {
-    pub(crate) fn pinned_header_commands(&self, cx: &gpui::App) -> Vec<(String, String, AtlasIcon)> {
-        if self.state.profiles.active().pinned_commands.is_empty() { return Vec::new(); }
+    pub(crate) fn pinned_header_commands(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<(String, String, AtlasIcon)> {
+        if self.state.profiles.active().pinned_commands.is_empty() {
+            return Vec::new();
+        }
         let groups = self.command_groups(cx);
-        self.state.profiles.active().pinned_commands.iter().filter_map(|id| {
-            groups.iter().flat_map(|(_, _, _, defs)| defs).find(|def| &def.id == id)
-                .map(|def| (def.id.clone(), def.title.clone(), def.icon))
-        }).collect()
+        self.state
+            .profiles
+            .active()
+            .pinned_commands
+            .iter()
+            .filter_map(|id| {
+                groups
+                    .iter()
+                    .flat_map(|(_, _, _, defs)| defs)
+                    .find(|def| &def.id == id)
+                    .map(|def| (def.id.clone(), def.title.clone(), def.icon))
+            })
+            .collect()
     }
 
-    pub(crate) fn run_pinned_header_command(&mut self, pane: atlas_model::pane::TabId, id: &str, cx: &gpui::App) {
+    pub(crate) fn run_pinned_header_command(
+        &mut self,
+        pane: atlas_model::pane::TabId,
+        id: &str,
+        cx: &gpui::App,
+    ) {
         self.activate_tab(pane);
         // Resolve after focus changes so pane IDs, selections and paths belong
         // to the clicked panel, including context-sensitive shell operations.
-        let action = self.command_groups(cx).into_iter().flat_map(|(_, _, _, defs)| defs)
-            .find(|def| def.id == id).map(|def| def.action);
-        if let Some(action) = action { self.process_actions(vec![action]); }
+        let action = self
+            .command_groups(cx)
+            .into_iter()
+            .flat_map(|(_, _, _, defs)| defs)
+            .find(|def| def.id == id)
+            .map(|def| def.action);
+        if let Some(action) = action {
+            self.process_actions(vec![action]);
+        }
     }
 }
 
@@ -157,11 +212,20 @@ mod inline_keyword_tests {
 
     #[test]
     fn inline_keywords_are_searchable_but_never_displayed() {
-        let command = CommandDef::new("create", "Crear Carpeta^nueva, directorio,,mkdir", "", AtlasIcon::Plus, Action::CreateFolderFocused)
-            .with_aliases(&["folder"]);
+        let command = CommandDef::new(
+            "create",
+            "Crear Carpeta^nueva, directorio,,mkdir",
+            "",
+            AtlasIcon::Plus,
+            Action::CreateFolderFocused,
+        )
+        .with_aliases(&["folder"]);
         assert_eq!(command.title, "Crear Carpeta");
         assert_eq!(command.aliases, ["nueva", "directorio", "mkdir", "folder"]);
-        assert_eq!(command.item(false, None, false).title.as_ref(), "Crear Carpeta");
+        assert_eq!(
+            command.item(false, None, false).title.as_ref(),
+            "Crear Carpeta"
+        );
     }
 }
 
@@ -329,7 +393,11 @@ fn split_query_base(query: &str) -> Option<(PathBuf, String)> {
     }
     let pos = q.rfind(['/', '\\'])?;
     let (base, rest) = q.split_at(pos + 1);
-    let base_trimmed = if base.len() > 1 && (base.ends_with('/') || base.ends_with('\\')) && !base.ends_with("://") && base != "/" {
+    let base_trimmed = if base.len() > 1
+        && (base.ends_with('/') || base.ends_with('\\'))
+        && !base.ends_with("://")
+        && base != "/"
+    {
         base.trim_end_matches(['/', '\\'])
     } else {
         base
@@ -341,14 +409,21 @@ pub(crate) fn expand_home_query(query: &str, home: &std::path::Path) -> Option<S
     let rest = if query == "~" {
         ""
     } else {
-        query.strip_prefix("~/").or_else(|| query.strip_prefix("~\\"))?
+        query
+            .strip_prefix("~/")
+            .or_else(|| query.strip_prefix("~\\"))?
     };
     let rest = if !cfg!(windows) && rest.contains('\\') {
         rest.replace('\\', "/")
     } else {
         rest.to_string()
     };
-    Some(format!("{}{}{}", home.display(), std::path::MAIN_SEPARATOR, rest))
+    Some(format!(
+        "{}{}{}",
+        home.display(),
+        std::path::MAIN_SEPARATOR,
+        rest
+    ))
 }
 
 fn merge_goto_entries(
@@ -378,7 +453,10 @@ fn goto_location_label(path: &std::path::Path, home: Option<&std::path::Path>) -
             return parent_str.to_string();
         }
     }
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(path);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(path);
     if let Some(relative) = home.and_then(|home| parent.strip_prefix(home).ok()) {
         if relative.as_os_str().is_empty() {
             return "~".to_owned();
@@ -419,27 +497,33 @@ mod goto_query_tests {
 
     #[test]
     fn location_labels_keep_real_separators_and_omit_the_repeated_filename() {
-        let home = Path::new("C:\\Users\\user-test");
-        let path = home.join("developer").join("git").join("My Project");
-        assert_eq!(goto_location_label(&path, Some(home)), format!("~{0}developer{0}git", std::path::MAIN_SEPARATOR));
-        assert_eq!(goto_location_label(&home.join("myproj"), Some(home)), "~");
-        assert_eq!(goto_location_label(Path::new("D:\\Projects\\egui-app"), Some(home)), "D:\\Projects");
+        let home = Path::new("C:\\Users\\finder-test");
+        let path = home.join("developer").join("git").join("OS Vida");
+        assert_eq!(
+            goto_location_label(&path, Some(home)),
+            format!("~{0}developer{0}git", std::path::MAIN_SEPARATOR)
+        );
+        assert_eq!(goto_location_label(&home.join("pexer"), Some(home)), "~");
+        assert_eq!(
+            goto_location_label(Path::new("D:\\Projects\\egui-app"), Some(home)),
+            "D:\\Projects"
+        );
     }
 
     #[test]
     fn home_paths_scope_partial_folder_names() {
-        let home = Path::new("C:\\Users\\user-test");
-        for query in ["~\\developer\\git\\myproj", "~/developer/git/myproj"] {
+        let home = Path::new("C:\\Users\\finder-test");
+        for query in ["~\\developer\\git\\pexer", "~/developer/git/pexer"] {
             let expanded = expand_home_query(query, home).unwrap();
             let (base, needle) = split_query_base(&expanded).unwrap();
             assert_eq!(base, home.join("developer").join("git"));
-            assert_eq!(needle, "myproj");
+            assert_eq!(needle, "pexer");
         }
     }
 
     #[test]
     fn home_root_and_trailing_separator_have_empty_needles() {
-        let home = Path::new("C:\\Users\\user-test");
+        let home = Path::new("C:\\Users\\finder-test");
         for query in ["~", "~/", "~\\"] {
             let expanded = expand_home_query(query, home).unwrap();
             let (base, needle) = split_query_base(&expanded).unwrap();
@@ -450,7 +534,7 @@ mod goto_query_tests {
 
     #[test]
     fn filename_queries_and_named_users_are_not_home_paths() {
-        let home = Path::new("C:\\Users\\user-test");
+        let home = Path::new("C:\\Users\\finder-test");
         for query in ["egui", "~someone/developer", "file~name"] {
             assert!(expand_home_query(query, home).is_none());
             assert!(split_query_base(query).is_none());
@@ -493,6 +577,34 @@ mod goto_query_tests {
     }
 
     #[test]
+    fn previous_page_stays_visible_while_the_next_query_is_pending() {
+        use atlas_core::search::nucleo_pool::IndexEntry;
+        let entry = |path: &str| IndexEntry {
+            path: path.into(),
+            is_dir: true,
+        };
+        let root = Path::new("home");
+        let mut snapshot = GotoSnapshot::default();
+        snapshot.prepare("dow", root, false, false);
+        assert!(snapshot.shown().is_none());
+        snapshot.publish(vec![entry("home/Downloads")], false);
+        snapshot.prepare("down", root, false, false);
+        assert!(snapshot.is_pending());
+        assert_eq!(snapshot.shown().unwrap().0[0].path, Path::new("home/Downloads"));
+        // Typing again before an answer keeps the last published page.
+        snapshot.prepare("downl", root, false, false);
+        assert_eq!(snapshot.shown().unwrap().0.len(), 1);
+        snapshot.publish(vec![entry("home/Downloads/new")], false);
+        assert_eq!(
+            snapshot.shown().unwrap().0[0].path,
+            Path::new("home/Downloads/new")
+        );
+        // A different scope never shows rows from another index.
+        snapshot.prepare("downl", Path::new("other"), false, false);
+        assert!(snapshot.shown().is_none());
+    }
+
+    #[test]
     fn empty_results_are_final_and_scope_or_filter_changes_start_a_new_snapshot() {
         let root = Path::new("home");
         let mut snapshot = GotoSnapshot::default();
@@ -518,18 +630,26 @@ mod goto_query_tests {
             is_dir: true,
         };
         let entries = merge_goto_entries(
-            vec![entry("developer/git/myproj"), entry("developer/git/myproj")],
-            vec![entry("node_modules/duplexer"), entry("developer/git/myproj")],
+            vec![entry("developer/git/pexer"), entry("developer/git/pexer")],
+            vec![entry("node_modules/duplexer"), entry("developer/git/pexer")],
         );
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].path, Path::new("developer/git/myproj"));
+        assert_eq!(entries[0].path, Path::new("developer/git/pexer"));
     }
 
     #[test]
     fn literal_names_lead_weak_fuzzy_matches() {
-        assert!(filename_match_quality("myproj", "myproj") > filename_match_quality("duplexer", "myproj"));
-        assert!(filename_match_quality("egui-app", "egui") > filename_match_quality("bevy_egui", "egui"));
-        assert!(filename_match_quality("bevy_egui", "egui") > filename_match_quality("registry_utils", "egui"));
+        assert!(
+            filename_match_quality("pexer", "pexer") > filename_match_quality("duplexer", "pexer")
+        );
+        assert!(
+            filename_match_quality("egui-app", "egui")
+                > filename_match_quality("bevy_egui", "egui")
+        );
+        assert!(
+            filename_match_quality("bevy_egui", "egui")
+                > filename_match_quality("registry_utils", "egui")
+        );
         assert_eq!(filename_match_quality("Egui", "egui"), 4);
         assert_eq!(filename_match_quality("egui", "Egui"), 1);
     }
@@ -537,13 +657,13 @@ mod goto_query_tests {
     #[test]
     fn familiar_projects_precede_other_copies_of_the_same_folder_name() {
         let current = Path::new("home/developer");
-        let bookmarks = vec!["home/projects/My Project".into()];
-        let recent = vec!["home/old/My Project".into(), "home/work/My Project".into()];
+        let bookmarks = vec!["home/projects/OS Vida".into()];
+        let recent = vec!["home/old/OS Vida".into(), "home/work/OS Vida".into()];
         let mut paths = vec![
-            Path::new("other/My Project"),
-            Path::new("home/old/My Project"),
-            Path::new("home/work/My Project"),
-            Path::new("home/projects/My Project"),
+            Path::new("other/OS Vida"),
+            Path::new("home/old/OS Vida"),
+            Path::new("home/work/OS Vida"),
+            Path::new("home/projects/OS Vida"),
             current,
         ];
         paths.sort_by_key(|path| goto_familiarity(path, current, &bookmarks, &recent));
@@ -551,10 +671,10 @@ mod goto_query_tests {
             paths,
             vec![
                 current,
-                Path::new("home/projects/My Project"),
-                Path::new("home/work/My Project"),
-                Path::new("home/old/My Project"),
-                Path::new("other/My Project")
+                Path::new("home/projects/OS Vida"),
+                Path::new("home/work/OS Vida"),
+                Path::new("home/old/OS Vida"),
+                Path::new("other/OS Vida")
             ]
         );
     }
@@ -581,11 +701,76 @@ fn section_or_empty(
     }
 }
 
+/// One remappable command as listed by the settings shortcut editor.
+pub(crate) struct ShortcutCommand {
+    pub id: &'static str,
+    pub title: gpui::SharedString,
+    pub group: gpui::SharedString,
+    pub icon: AtlasIcon,
+    pub keywords: String,
+}
+
 impl App {
+    /// Every remappable command, titled like the palette shows it. Commands
+    /// the palette doesn't list (cursor movement…) get a title from their id.
+    pub(crate) fn shortcut_commands(&self, cx: &gpui::App) -> Vec<ShortcutCommand> {
+        let mut titled: std::collections::HashMap<
+            String,
+            (gpui::SharedString, gpui::SharedString, AtlasIcon, String),
+        > = std::collections::HashMap::new();
+        for (_, group, _, commands) in self.command_groups(cx) {
+            for command in commands {
+                titled.entry(command.id.clone()).or_insert_with(|| {
+                    (
+                        command.title.clone().into(),
+                        group.clone(),
+                        command.icon,
+                        command.aliases.join(" "),
+                    )
+                });
+            }
+        }
+        crate::input::commands::COMMANDS
+            .iter()
+            .filter(|meta| meta.remappable)
+            .map(|meta| match titled.remove(meta.id) {
+                Some((title, group, icon, keywords)) => ShortcutCommand {
+                    id: meta.id,
+                    title,
+                    group,
+                    icon,
+                    keywords,
+                },
+                None => {
+                    let (group, name) = meta.id.split_once('.').unwrap_or(("", meta.id));
+                    let mut name = name.replace('-', " ");
+                    if let Some(first) = name.get(..1) {
+                        name = first.to_uppercase() + &name[1..];
+                    }
+                    let mut group = group.to_string();
+                    if let Some(first) = group.get(..1) {
+                        group = first.to_uppercase() + &group[1..];
+                    }
+                    ShortcutCommand {
+                        id: meta.id,
+                        title: name.into(),
+                        group: group.into(),
+                        icon: AtlasIcon::Command,
+                        keywords: meta.id.to_string(),
+                    }
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn shortcut_conflict_message(&self, cx: &gpui::App) -> Option<String> {
         let id = self.command_shortcut_conflict.as_ref()?;
-        let title = self.command_groups(cx).into_iter().flat_map(|(_, _, _, commands)| commands)
-            .find(|command| command.id == *id).map_or_else(|| id.clone(), |command| command.title);
+        let title = self
+            .command_groups(cx)
+            .into_iter()
+            .flat_map(|(_, _, _, commands)| commands)
+            .find(|command| command.id == *id)
+            .map_or_else(|| id.clone(), |command| command.title);
         Some(rust_i18n::t!("shortcut_conflict", command = title).to_string())
     }
 
@@ -849,17 +1034,21 @@ impl App {
                         .scores(&needle, names.iter().map(String::as_str));
                     // Multi-word queries ("emi pers") match successive path
                     // segments; a complete in-order match outranks scattered ones.
-                    let segment_scores: Vec<Option<u32>> = if needle.split_whitespace().nth(1).is_some() {
-                        entries
-                            .iter()
-                            .map(|e| {
-                                let m = match_path_tokens(&needle, &relative_path(&e.path).to_string_lossy());
-                                m.complete.then_some(m.score)
-                            })
-                            .collect()
-                    } else {
-                        vec![None; entries.len()]
-                    };
+                    let segment_scores: Vec<Option<u32>> =
+                        if needle.split_whitespace().nth(1).is_some() {
+                            entries
+                                .iter()
+                                .map(|e| {
+                                    let m = match_path_tokens(
+                                        &needle,
+                                        &relative_path(&e.path).to_string_lossy(),
+                                    );
+                                    m.complete.then_some(m.score)
+                                })
+                                .collect()
+                        } else {
+                            vec![None; entries.len()]
+                        };
                     let mut order: Vec<usize> = (0..entries.len()).collect();
                     order.sort_by(|&a, &b| {
                         segment_scores[b]
@@ -900,7 +1089,7 @@ impl App {
                     self.goto_snapshot.publish(ranked, files_first);
                 }
             }
-            let (entries, files_first) = self.goto_snapshot.results.clone().unwrap_or_default();
+            let (entries, files_first) = self.goto_snapshot.shown().cloned().unwrap_or_default();
 
             // Each category capped — and the matched characters of the name
             // tinted for scanability.
@@ -965,7 +1154,9 @@ impl App {
             }
 
             let clean_name = needle.trim();
-            if !direct_exists && !clean_name.is_empty() {
+            // Offered only once results settle; before that it would sit alone
+            // at the top and get pushed down when the matches arrive.
+            if !direct_exists && !clean_name.is_empty() && !self.goto_snapshot.is_pending() {
                 let mut create_folder_item = PaletteItem::new(
                     rust_i18n::t!("palette_create_folder", name = clean_name),
                     Action::CreateFolder {
@@ -1002,22 +1193,78 @@ impl App {
         if !content_mode && !trimmed.is_empty() && split_query_base(trimmed).is_none() {
             let mut semantic = Vec::new();
             for (icon, label, path, keywords) in [
-                (AtlasIcon::TextFile, rust_i18n::t!("palette_places_documents"), dirs::document_dir(), "pdf paper docs informe text"),
-                (AtlasIcon::Image, rust_i18n::t!("palette_places_pictures"), dirs::picture_dir(), "photos pics capturas wallpaper img"),
-                (AtlasIcon::Music, rust_i18n::t!("palette_places_music"), dirs::audio_dir(), "sound audio mp3 flac wav"),
-                (AtlasIcon::Download, rust_i18n::t!("palette_places_downloads"), dirs::download_dir(), "installer setup torrent pkg"),
+                (
+                    AtlasIcon::TextFile,
+                    rust_i18n::t!("palette_places_documents"),
+                    dirs::document_dir(),
+                    "pdf paper docs informe text",
+                ),
+                (
+                    AtlasIcon::Image,
+                    rust_i18n::t!("palette_places_pictures"),
+                    dirs::picture_dir(),
+                    "photos pics capturas wallpaper img",
+                ),
+                (
+                    AtlasIcon::Music,
+                    rust_i18n::t!("palette_places_music"),
+                    dirs::audio_dir(),
+                    "sound audio mp3 flac wav",
+                ),
+                (
+                    AtlasIcon::Download,
+                    rust_i18n::t!("palette_places_downloads"),
+                    dirs::download_dir(),
+                    "installer setup torrent pkg",
+                ),
             ] {
-                if let Some(path) = path.filter(|_| self.fuzzy_scorer.scores(trimmed, keywords.split_whitespace()).iter().any(Option::is_some)) {
-                    semantic.push(goto_entry(label.to_string(), path, icon, true, focused_tile, pane));
+                if let Some(path) = path.filter(|_| {
+                    self.fuzzy_scorer
+                        .scores(trimmed, keywords.split_whitespace())
+                        .iter()
+                        .any(Option::is_some)
+                }) {
+                    semantic.push(goto_entry(
+                        label.to_string(),
+                        path,
+                        icon,
+                        true,
+                        focused_tile,
+                        pane,
+                    ));
                 }
             }
-            if self.fuzzy_scorer.scores(trimmed, ["root", "pc", "disks", "discos", "volumes", "equipo"]).iter().any(Option::is_some) {
-                semantic.extend(atlas_core::fs::mounts::list_drives().into_iter().map(|drive| {
-                    let icon = crate::ui::sidebar::drive_icon(&drive);
-                    goto_entry(drive.label, drive.mount_point, icon, true, focused_tile, pane)
-                }));
+            if self
+                .fuzzy_scorer
+                .scores(
+                    trimmed,
+                    ["root", "pc", "disks", "discos", "volumes", "equipo"],
+                )
+                .iter()
+                .any(Option::is_some)
+            {
+                semantic.extend(
+                    atlas_core::fs::mounts::list_drives()
+                        .into_iter()
+                        .map(|drive| {
+                            let icon = crate::ui::sidebar::drive_icon(&drive);
+                            goto_entry(
+                                drive.label,
+                                drive.mount_point,
+                                icon,
+                                true,
+                                focused_tile,
+                                pane,
+                            )
+                        }),
+                );
             }
-            let mut places = section_or_empty("semantic-places", AtlasIcon::House, rust_i18n::t!("palette_sec_places"), semantic);
+            let mut places = section_or_empty(
+                "semantic-places",
+                AtlasIcon::House,
+                rust_i18n::t!("palette_sec_places"),
+                semantic,
+            );
             places.append(&mut sections);
             sections = places;
         }
@@ -1161,14 +1408,7 @@ impl App {
             .take(GOTO_HOME_LIMIT)
             .map(|d| {
                 let icon = crate::ui::sidebar::drive_icon(&d);
-                goto_entry(
-                    d.label.clone(),
-                    d.mount_point,
-                    icon,
-                    true,
-                    tab,
-                    pane,
-                )
+                goto_entry(d.label.clone(), d.mount_point, icon, true, tab, pane)
             })
             .collect();
         sections.extend(section_or_empty(
@@ -1247,7 +1487,7 @@ impl App {
             p.map(|p| goto_entry(label.to_string(), p, ic, true, tab, pane))
         })
         .collect();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             let mut recycle_bin = PaletteItem::new(
                 rust_i18n::t!("cmd_nav_recycle_bin_title").to_string(),
@@ -1281,7 +1521,11 @@ impl App {
 
     /// Flip the per-profile extended goto index (Settings) and rebuild it.
     pub(crate) fn set_goto_extended_index(&mut self, on: bool) {
-        self.state.profiles.active_mut().prefs.set("goto_extended_index", &on);
+        self.state
+            .profiles
+            .active_mut()
+            .prefs
+            .set("goto_extended_index", &on);
         atlas_core::util::config::save_profiles(&self.state.profiles);
         self.goto_index_root = None;
         self.goto_snapshot = Default::default();
@@ -1390,7 +1634,9 @@ impl App {
                     .find(|def| def.id == *id)
             })
             .collect();
-        if let Some((best, items)) = self.scored_command_items(&quick_defs, true, &pinned, pattern.as_ref()) {
+        if let Some((best, items)) =
+            self.scored_command_items(&quick_defs, true, &pinned, pattern.as_ref())
+        {
             scored.push((
                 best,
                 0,
@@ -1409,7 +1655,9 @@ impl App {
             let icon = icon.clone();
             let title = title.clone();
             let id = id;
-            if let Some((best, items)) = self.scored_command_items(&refs, false, &pinned, pattern.as_ref()) {
+            if let Some((best, items)) =
+                self.scored_command_items(&refs, false, &pinned, pattern.as_ref())
+            {
                 scored.push((
                     best,
                     decl + 1,
@@ -1421,6 +1669,12 @@ impl App {
                         items,
                     },
                 ));
+            }
+        }
+
+        if let Some(pattern) = pattern.as_ref() {
+            if let Some(section) = self.settings_command_section(&query, pattern, cx) {
+                scored.push(section);
             }
         }
 
@@ -1440,6 +1694,65 @@ impl App {
         }
     }
 
+    /// Settings matching the query, shown with their live value. Switches
+    /// flip in place; everything else opens Settings on that row.
+    fn settings_command_section(
+        &mut self,
+        query: &str,
+        pattern: &atlas_core::search::fuzzy::Pattern,
+        cx: &gpui::App,
+    ) -> Option<(u32, usize, PaletteSection)> {
+        use crate::ui::settings_palette::{value_label, Control, SETTINGS};
+        let mut scored: Vec<(u32, PaletteItem)> = SETTINGS
+            .iter()
+            .filter_map(|def| {
+                let title = def.title();
+                let score = self
+                    .fuzzy_scorer
+                    .score_pattern(pattern, &title)
+                    .or_else(|| def.words_match(query).then_some(1))?
+                    // Commands named after the same words stay ahead of settings.
+                    .saturating_sub(8)
+                    .max(1);
+                let action = if matches!(def.control, Control::Toggle { .. }) {
+                    Action::ToggleSetting(def.id)
+                } else {
+                    Action::OpenSettingAt(def.id)
+                };
+                let mut item = PaletteItem::new(title.clone(), action);
+                item.icon = Some(def.icon);
+                item.highlight = self.fuzzy_scorer.match_ranges_pattern(pattern, &title);
+                let category = def.category.title();
+                item.description = Some(match value_label(def, self, cx) {
+                    Some(value) => format!("{category} · {value}").into(),
+                    None => category,
+                });
+                if let Some(value) = value_label(def, self, cx)
+                    .filter(|_| matches!(def.control, Control::Toggle { .. }))
+                {
+                    item.shortcuts.push(ShortcutHint::Label(value));
+                }
+                Some((score, item))
+            })
+            .collect();
+        if scored.is_empty() {
+            return None;
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        let best = scored[0].0;
+        Some((
+            best,
+            usize::MAX,
+            PaletteSection {
+                id: "settings",
+                icon: Some(AtlasIcon::Gear),
+                title: Some(rust_i18n::t!("settings_title").into()),
+                collapsible: true,
+                items: scored.into_iter().map(|(_, item)| item).take(8).collect(),
+            },
+        ))
+    }
+
     /// Score `defs` against `query`: matching items as palette rows (best
     /// first, highlights applied) plus the section's best score for category
     /// re-ordering. `None` when nothing matches. An empty query keeps the
@@ -1457,9 +1770,11 @@ impl App {
                     if let Some(s) = self.fuzzy_scorer.score_pattern(pat, &d.title) {
                         return Some(s);
                     }
-                    if let Some(s) = d.aliases.iter().find_map(|alias| {
-                        self.fuzzy_scorer.score_pattern(pat, alias)
-                    }) {
+                    if let Some(s) = d
+                        .aliases
+                        .iter()
+                        .find_map(|alias| self.fuzzy_scorer.score_pattern(pat, alias))
+                    {
                         return Some(s.saturating_sub(5).max(1));
                     }
                     if let Some(s) = self.fuzzy_scorer.score_pattern(pat, &d.id) {
@@ -1542,14 +1857,22 @@ impl App {
             ),
             CommandDef::new(
                 "tab.reopen",
-                if rust_i18n::locale().starts_with("es") { "Reabrir pestaña cerrada^restaurar,deshacer,cerrada" } else { "Reopen closed tab^restore,undo,closed" },
+                if rust_i18n::locale().starts_with("es") {
+                    "Reabrir pestaña cerrada^restaurar,deshacer,cerrada"
+                } else {
+                    "Reopen closed tab^restore,undo,closed"
+                },
                 "Ctrl+Shift+T",
                 AtlasIcon::ArrowLeft,
                 Action::ReopenClosedTab,
             ),
             CommandDef::new(
                 "tab.detach",
-                if rust_i18n::locale().starts_with("es") { "Mover pestaña a nueva ventana^desacoplar,separar" } else { "Move tab to new window^detach,separate" },
+                if rust_i18n::locale().starts_with("es") {
+                    "Mover pestaña a nueva ventana^desacoplar,separar"
+                } else {
+                    "Move tab to new window^detach,separate"
+                },
                 "",
                 AtlasIcon::ArrowRight,
                 Action::DetachFocusedTab,
@@ -1666,13 +1989,83 @@ impl App {
                 AtlasIcon::SplitVertical,
                 Action::FocusNextPane,
             ),
-            CommandDef::new("pane.focus-left", rust_i18n::t!("cmd_pane_left_title"), rust_i18n::t!("cmd_pane_spatial_desc"), AtlasIcon::SplitHorizontal, Action::SelectLeftPanel),
-            CommandDef::new("pane.focus-right", rust_i18n::t!("cmd_pane_right_title"), rust_i18n::t!("cmd_pane_spatial_desc"), AtlasIcon::SplitHorizontal, Action::SelectRightPanel),
-            CommandDef::new("pane.focus-above", rust_i18n::t!("cmd_pane_above_title"), rust_i18n::t!("cmd_pane_spatial_desc"), AtlasIcon::SplitVertical, Action::SelectPanelAbove),
-            CommandDef::new("pane.focus-below", rust_i18n::t!("cmd_pane_below_title"), rust_i18n::t!("cmd_pane_spatial_desc"), AtlasIcon::SplitVertical, Action::SelectPanelBelow),
-            CommandDef::new("pane.even-siblings", rust_i18n::t!("cmd_pane_even_siblings_title"), rust_i18n::t!("cmd_pane_even_siblings_desc"), AtlasIcon::SplitHorizontal, Action::EvenPanelSiblings),
-            CommandDef::new("pane.even-all", rust_i18n::t!("cmd_pane_even_all_title"), rust_i18n::t!("cmd_pane_even_all_desc"), AtlasIcon::SplitVertical, Action::EvenAllPanes),
-            CommandDef::new("folder.inherit-view", rust_i18n::t!("cmd_folder_inherit_title"), rust_i18n::t!("cmd_folder_inherit_desc"), AtlasIcon::Folder, Action::ToggleFolderViewRecursive),
+            CommandDef::new(
+                "pane.focus-left",
+                rust_i18n::t!("cmd_pane_left_title"),
+                rust_i18n::t!("cmd_pane_spatial_desc"),
+                AtlasIcon::SplitHorizontal,
+                Action::SelectLeftPanel,
+            ),
+            CommandDef::new(
+                "pane.focus-right",
+                rust_i18n::t!("cmd_pane_right_title"),
+                rust_i18n::t!("cmd_pane_spatial_desc"),
+                AtlasIcon::SplitHorizontal,
+                Action::SelectRightPanel,
+            ),
+            CommandDef::new(
+                "pane.focus-above",
+                rust_i18n::t!("cmd_pane_above_title"),
+                rust_i18n::t!("cmd_pane_spatial_desc"),
+                AtlasIcon::SplitVertical,
+                Action::SelectPanelAbove,
+            ),
+            CommandDef::new(
+                "pane.focus-below",
+                rust_i18n::t!("cmd_pane_below_title"),
+                rust_i18n::t!("cmd_pane_spatial_desc"),
+                AtlasIcon::SplitVertical,
+                Action::SelectPanelBelow,
+            ),
+            CommandDef::new(
+                "pane.even-siblings",
+                rust_i18n::t!("cmd_pane_even_siblings_title"),
+                rust_i18n::t!("cmd_pane_even_siblings_desc"),
+                AtlasIcon::SplitHorizontal,
+                Action::EvenPanelSiblings,
+            ),
+            CommandDef::new(
+                "pane.even-all",
+                rust_i18n::t!("cmd_pane_even_all_title"),
+                rust_i18n::t!("cmd_pane_even_all_desc"),
+                AtlasIcon::SplitVertical,
+                Action::EvenAllPanes,
+            ),
+            CommandDef::new(
+                "pane.move-left",
+                rust_i18n::t!("cmd_pane_move_left_title"),
+                rust_i18n::t!("cmd_pane_move_desc"),
+                AtlasIcon::ArrowLeft,
+                Action::MoveTabToPanel(crate::ui::tab_reorder::PanelDirection::Left),
+            ),
+            CommandDef::new(
+                "pane.move-right",
+                rust_i18n::t!("cmd_pane_move_right_title"),
+                rust_i18n::t!("cmd_pane_move_desc"),
+                AtlasIcon::ArrowRight,
+                Action::MoveTabToPanel(crate::ui::tab_reorder::PanelDirection::Right),
+            ),
+            CommandDef::new(
+                "pane.move-above",
+                rust_i18n::t!("cmd_pane_move_above_title"),
+                rust_i18n::t!("cmd_pane_move_desc"),
+                AtlasIcon::SplitVertical,
+                Action::MoveTabToPanel(crate::ui::tab_reorder::PanelDirection::Above),
+            ),
+            CommandDef::new(
+                "pane.move-below",
+                rust_i18n::t!("cmd_pane_move_below_title"),
+                rust_i18n::t!("cmd_pane_move_desc"),
+                AtlasIcon::SplitVertical,
+                Action::MoveTabToPanel(crate::ui::tab_reorder::PanelDirection::Below),
+            ),
+            CommandDef::new(
+                "folder.inherit-view",
+                rust_i18n::t!("cmd_folder_inherit_title"),
+                rust_i18n::t!("cmd_folder_inherit_desc"),
+                AtlasIcon::Folder,
+                Action::ToggleFolderViewRecursive,
+            ),
         ];
 
         let nav = vec![
@@ -1711,7 +2104,7 @@ impl App {
                 AtlasIcon::ArrowClockwise,
                 Action::Refresh(focused),
             ),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             CommandDef::new(
                 "nav.recycle-bin",
                 rust_i18n::t!("cmd_nav_recycle_bin_title"),
@@ -1952,6 +2345,13 @@ impl App {
                 Action::ToggleInspector,
             ),
             CommandDef::new(
+                "view.quick-look",
+                rust_i18n::t!("cmd_quick_look_title"),
+                rust_i18n::t!("cmd_view_inspector_desc"),
+                AtlasIcon::Eye,
+                Action::ToggleInspector,
+            ),
+            CommandDef::new(
                 "view.branch-view",
                 rust_i18n::t!("cmd_view_branch_view_title"),
                 rust_i18n::t!("cmd_view_branch_view_desc"),
@@ -2012,58 +2412,115 @@ impl App {
                 Action::SetViewMode(ViewMode::Tree),
             ),
             CommandDef::new(
+                "view.sort-name",
+                rust_i18n::t!("cmd_sort_name"),
+                "",
+                AtlasIcon::SortAscending,
+                Action::SortBy(atlas_model::file_entry::SortColumn::Name),
+            ),
+            CommandDef::new(
+                "view.sort-modified",
+                rust_i18n::t!("cmd_sort_modified"),
+                "",
+                AtlasIcon::SortAscending,
+                Action::SortBy(atlas_model::file_entry::SortColumn::Modified),
+            ),
+            CommandDef::new(
+                "view.sort-size",
+                rust_i18n::t!("cmd_sort_size"),
+                "",
+                AtlasIcon::SortAscending,
+                Action::SortBy(atlas_model::file_entry::SortColumn::Size),
+            ),
+            CommandDef::new(
+                "view.sort-type",
+                rust_i18n::t!("cmd_sort_type"),
+                "",
+                AtlasIcon::SortAscending,
+                Action::SortBy(atlas_model::file_entry::SortColumn::Kind),
+            ),
+            CommandDef::new(
+                "view.sort-reverse",
+                rust_i18n::t!("cmd_sort_reverse"),
+                "",
+                AtlasIcon::SortAscending,
+                Action::ReverseSort,
+            ),
+            CommandDef::new(
                 "view.group-none",
-                rust_i18n::t!("cmd_group_none"), "", AtlasIcon::List,
+                rust_i18n::t!("cmd_group_none"),
+                "",
+                AtlasIcon::List,
                 Action::SetGroupBy(atlas_model::tab::GroupBy::None),
             ),
             CommandDef::new(
                 "view.group-date",
-                rust_i18n::t!("cmd_group_date"), "", AtlasIcon::List,
+                rust_i18n::t!("cmd_group_date"),
+                "",
+                AtlasIcon::List,
                 Action::SetGroupBy(atlas_model::tab::GroupBy::Date),
             ),
             CommandDef::new(
                 "view.group-size",
-                rust_i18n::t!("cmd_group_size"), "", AtlasIcon::List,
+                rust_i18n::t!("cmd_group_size"),
+                "",
+                AtlasIcon::List,
                 Action::SetGroupBy(atlas_model::tab::GroupBy::Size),
             ),
             CommandDef::new(
                 "view.group-type",
-                rust_i18n::t!("cmd_group_type"), "", AtlasIcon::List,
+                rust_i18n::t!("cmd_group_type"),
+                "",
+                AtlasIcon::List,
                 Action::SetGroupBy(atlas_model::tab::GroupBy::Type),
             ),
             CommandDef::new(
                 "view.group-name",
-                rust_i18n::t!("cmd_group_name"), "", AtlasIcon::List,
+                rust_i18n::t!("cmd_group_name"),
+                "",
+                AtlasIcon::List,
                 Action::SetGroupBy(atlas_model::tab::GroupBy::Name),
             ),
             CommandDef::new(
                 "view.group-created",
-                rust_i18n::t!("cmd_group_created"), "", AtlasIcon::List,
+                rust_i18n::t!("cmd_group_created"),
+                "",
+                AtlasIcon::List,
                 Action::SetGroupBy(atlas_model::tab::GroupBy::Created),
             ),
             CommandDef::new(
                 "view.group-accessed",
-                rust_i18n::t!("cmd_group_accessed"), "", AtlasIcon::List,
+                rust_i18n::t!("cmd_group_accessed"),
+                "",
+                AtlasIcon::List,
                 Action::SetGroupBy(atlas_model::tab::GroupBy::Accessed),
             ),
             CommandDef::new(
                 "view.group-deleted",
-                rust_i18n::t!("cmd_group_deleted"), "", AtlasIcon::List,
+                rust_i18n::t!("cmd_group_deleted"),
+                "",
+                AtlasIcon::List,
                 Action::SetGroupBy(atlas_model::tab::GroupBy::Deleted),
             ),
             CommandDef::new(
                 "view.group-origin",
-                rust_i18n::t!("cmd_group_origin"), "", AtlasIcon::List,
+                rust_i18n::t!("cmd_group_origin"),
+                "",
+                AtlasIcon::List,
                 Action::SetGroupBy(atlas_model::tab::GroupBy::Origin),
             ),
             CommandDef::new(
                 "view.group-expand",
-                rust_i18n::t!("cmd_group_expand"), "", AtlasIcon::List,
+                rust_i18n::t!("cmd_group_expand"),
+                "",
+                AtlasIcon::List,
                 Action::SetAllGroupsCollapsed(false),
             ),
             CommandDef::new(
                 "view.group-collapse",
-                rust_i18n::t!("cmd_group_collapse"), "", AtlasIcon::List,
+                rust_i18n::t!("cmd_group_collapse"),
+                "",
+                AtlasIcon::List,
                 Action::SetAllGroupsCollapsed(true),
             ),
             CommandDef::new(
@@ -2180,7 +2637,9 @@ impl App {
         let focused_dir = self
             .tab_data_for(focused)
             .and_then(|t| t.location.fs_dir().map(std::path::Path::to_path_buf));
-        let archive_focused = self.tab_data_for(focused).is_some_and(|t| t.location.is_archive());
+        let archive_focused = self
+            .tab_data_for(focused)
+            .is_some_and(|t| t.location.is_archive());
         let recycle_focused = self
             .tab_data_for(focused)
             .is_some_and(|t| t.location == atlas_model::location::Location::RecycleBin);
@@ -2392,9 +2851,17 @@ impl App {
             ));
         }
         #[cfg(windows)]
-        if self.tab_data_for(focused).is_some_and(|tab| tab.location.fs_dir().is_some()) {
-            files.push(CommandDef::new("files.paste-shortcut", rust_i18n::t!("cmd_paste_shortcut_title"),
-                rust_i18n::t!("cmd_paste_shortcut_desc"), AtlasIcon::Copy, Action::PasteShortcutFocused));
+        if self
+            .tab_data_for(focused)
+            .is_some_and(|tab| tab.location.fs_dir().is_some())
+        {
+            files.push(CommandDef::new(
+                "files.paste-shortcut",
+                rust_i18n::t!("cmd_paste_shortcut_title"),
+                rust_i18n::t!("cmd_paste_shortcut_desc"),
+                AtlasIcon::Copy,
+                Action::PasteShortcutFocused,
+            ));
         }
         if recycle_focused {
             files.push(CommandDef::new(
@@ -2571,6 +3038,23 @@ impl App {
                 rust_i18n::t!("cmd_sys_deactivate_license_desc"),
                 AtlasIcon::Lock,
                 Action::DeactivateLicense,
+            ),
+            // Crash reports are collected only on Windows (atlas-win-space).
+            #[cfg(windows)]
+            CommandDef::new(
+                "sys.crash-reports",
+                rust_i18n::t!("cmd_sys_crash_reports_title"),
+                rust_i18n::t!("cmd_sys_crash_reports_desc"),
+                AtlasIcon::Lifebuoy,
+                Action::OpenCrashReports,
+            ),
+            #[cfg(windows)]
+            CommandDef::new(
+                "sys.send-crash-report",
+                rust_i18n::t!("cmd_sys_send_crash_report_title"),
+                rust_i18n::t!("cmd_sys_send_crash_report_desc"),
+                AtlasIcon::Lifebuoy,
+                Action::SendCrashReport,
             ),
             CommandDef::new(
                 "sys.save-session",

@@ -59,6 +59,8 @@ pub enum Action {
     SelectPanelBelow,
     EvenPanelSiblings,
     EvenAllPanes,
+    /// Move the focused tab into the nearest visible panel in this direction.
+    MoveTabToPanel(crate::ui::tab_reorder::PanelDirection),
     ToggleFolderViewRecursive,
     FocusNextTab,
     FocusPreviousTab,
@@ -180,8 +182,14 @@ pub enum Action {
         col: SortColumn,
         dir: SortDir,
     },
+    /// Sort the focused pane by a column; repeating it flips the direction.
+    SortBy(SortColumn),
+    ReverseSort,
     SetGroupBy(atlas_model::tab::GroupBy),
-    ToggleGroup { tab: TabId, id: String },
+    ToggleGroup {
+        tab: TabId,
+        id: String,
+    },
     /// Open (`false`) or close (`true`) every group of the focused pane.
     SetAllGroupsCollapsed(bool),
     OpenGotoBar,
@@ -215,10 +223,20 @@ pub enum Action {
     OpenConverter,
     OpenSettings,
     OpenSettingsAbout,
+    /// Open Settings with this setting (registry id) selected.
+    OpenSettingAt(&'static str),
+    /// Flip a switch setting (registry id) without opening Settings.
+    ToggleSetting(&'static str),
     /// Activate the Polar license key currently on the clipboard.
     ActivateLicense,
     /// Release this device's license activation so the key can move to another PC.
     DeactivateLicense,
+    /// Reveal the crash-report folder (newest report selected when there is one).
+    #[cfg(windows)]
+    OpenCrashReports,
+    /// Upload the previous session's crash report (text only, paths redacted).
+    #[cfg(windows)]
+    SendCrashReport,
     /// Open the Premium purchase options.
     GetPremium,
     OpenGettingStarted,

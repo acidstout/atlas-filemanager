@@ -11,8 +11,8 @@
 use crate::app::App;
 use crate::ui::inspector::rgba_to_render_image;
 use atlas_model::app_state::BgResult;
-use gpui::{point, px, size, Bounds, Corners, Pixels, Point, RenderImage};
 use gpui::ColorExt as _;
+use gpui::{point, px, size, Bounds, Corners, Pixels, Point, RenderImage};
 use gpui_component::ActiveTheme as _;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -47,13 +47,43 @@ pub(crate) const MAX_EXT_THUMB_INFLIGHT: usize = 8;
 pub(crate) const MAX_NATIVE_THUMB_INFLIGHT: usize = 16;
 
 /// Aspect-fit without upscaling; leave ten percent of the slot height as air.
-pub(crate) fn thumbnail_size(natural_w: f32, natural_h: f32, slot_w: f32, slot_h: f32) -> (f32, f32) {
+pub(crate) fn thumbnail_size(
+    natural_w: f32,
+    natural_h: f32,
+    slot_w: f32,
+    slot_h: f32,
+) -> (f32, f32) {
     let scale = (slot_w.max(0.0) / natural_w.max(1.0))
-        .min(slot_h.max(0.0) * 0.90 / natural_h.max(1.0)).min(1.0);
-    ((natural_w * scale).round().max(1.0), (natural_h * scale).round().max(1.0))
+        .min(slot_h.max(0.0) * 0.90 / natural_h.max(1.0))
+        .min(1.0);
+    (
+        (natural_w * scale).round().max(1.0),
+        (natural_h * scale).round().max(1.0),
+    )
 }
 
-/// Shared by retained and IMM surfaces: every preview texture (including PDF,
+/// Largest rect with the texture's own aspect that fits `slot`, centered. Shell
+/// icons are cropped to their visible art (a folder is wider than tall), so an
+/// icon slot must contain the texture, never stretch it to a square.
+pub(crate) fn contain_bounds(texture: &RenderImage, slot: Bounds<Pixels>) -> Bounds<Pixels> {
+    let natural = texture.size(0);
+    let (nw, nh) = (
+        i32::from(natural.width).max(1) as f32,
+        i32::from(natural.height).max(1) as f32,
+    );
+    let (sw, sh) = (f32::from(slot.size.width), f32::from(slot.size.height));
+    let scale = (sw / nw).min(sh / nh);
+    let (w, h) = (nw * scale, nh * scale);
+    Bounds {
+        origin: point(
+            slot.origin.x + px((sw - w) * 0.5),
+            slot.origin.y + px((sh - h) * 0.5),
+        ),
+        size: size(px(w), px(h)),
+    }
+}
+
+/// Shared by retained and DG surfaces: every preview texture (including PDF,
 /// video, RAW and extension previews) gets the same inner one-pixel outline.
 pub(crate) fn paint_thumbnail(
     window: &mut gpui::Window,
@@ -80,11 +110,17 @@ pub(crate) fn paint_thumbnail_state(
     hovered: bool,
 ) {
     let natural = texture.size(0);
-    let (width, height) = thumbnail_size(i32::from(natural.width) as f32,
-        i32::from(natural.height) as f32, slot_w, slot_h);
+    let (width, height) = thumbnail_size(
+        i32::from(natural.width) as f32,
+        i32::from(natural.height) as f32,
+        slot_w,
+        slot_h,
+    );
     let bounds = Bounds {
-        origin: point(px((f32::from(center.x) - width * 0.5).round()),
-            px((f32::from(center.y) - height * 0.5).round())),
+        origin: point(
+            px((f32::from(center.x) - width * 0.5).round()),
+            px((f32::from(center.y) - height * 0.5).round()),
+        ),
         size: size(px(width), px(height)),
     };
     let corners = Corners::all(px(3.0));
@@ -117,7 +153,9 @@ mod geometry_tests {
 
 impl App {
     pub(crate) fn request_recycle_bin_status(&mut self, refresh: bool) {
-        if !refresh && self.recycle_bin_status_checked { return; }
+        if !refresh && self.recycle_bin_status_checked {
+            return;
+        }
         if self.recycle_bin_status_inflight {
             self.recycle_bin_status_dirty |= refresh;
             return;
@@ -127,10 +165,17 @@ impl App {
         self.rt.spawn(async move {
             let full = tokio::task::spawn_blocking(|| {
                 #[cfg(windows)]
-                { crate::shell_thumb::recycle_bin_contains_items() }
+                {
+                    crate::shell_thumb::recycle_bin_contains_items()
+                }
                 #[cfg(not(windows))]
-                { atlas_core::fs::recycle_bin::contains_items() }
-            }).await.ok().flatten();
+                {
+                    atlas_core::fs::recycle_bin::contains_items()
+                }
+            })
+            .await
+            .ok()
+            .flatten();
             let _ = tx.send(BgResult::RecycleBinStatus(full));
         });
     }
@@ -142,7 +187,7 @@ impl App {
             let key = Self::shell_recycle_bin_icon_key();
             if self.ext_thumb_inflight.contains(&key) {
                 self.recycle_bin_icon_dirty = true;
-            } else if crate::ui::icons::is_windows_theme(&self.state.profiles.active().theme) {
+            } else if self.native_file_icons() {
                 self.load_shell_recycle_bin_icon(true);
             }
         }
@@ -159,7 +204,10 @@ impl App {
 
     #[cfg(target_os = "windows")]
     pub(crate) fn shell_folder_icon(&self) -> Option<Arc<crate::icon_theme::MultiResIcon>> {
-        self.shell_icons.get(&Self::shell_folder_icon_key()).cloned().flatten()
+        self.shell_icons
+            .get(&Self::shell_folder_icon_key())
+            .cloned()
+            .flatten()
     }
 
     #[cfg(target_os = "windows")]
@@ -182,7 +230,9 @@ impl App {
         /// Max cached per-file icons (exe/lnk/…); oldest are evicted.
         const MAX_PER_PATH_ICONS: usize = 512;
         if self.shell_icons.contains_key(&key)
-            || self.shell_icon_inflight.load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .shell_icon_inflight
+                .load(std::sync::atomic::Ordering::Relaxed)
                 >= MAX_SHELL_ICON_INFLIGHT
         {
             return;
@@ -248,7 +298,12 @@ impl App {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if ext.is_empty() || matches!(ext.as_str(), "exe" | "lnk" | "ico" | "scr" | "url" | "cur" | "msi") {
+        if ext.is_empty()
+            || matches!(
+                ext.as_str(),
+                "exe" | "lnk" | "ico" | "scr" | "url" | "cur" | "msi"
+            )
+        {
             PathBuf::from(format!("__atlas_shell_icon__{}", path.display()))
         } else {
             PathBuf::from(format!("__atlas_shell_icon__.{ext}"))
@@ -260,13 +315,17 @@ impl App {
         &self,
         path: &std::path::Path,
     ) -> Option<Arc<crate::icon_theme::MultiResIcon>> {
-        self.shell_icons.get(&Self::shell_type_icon_key(path)).cloned().flatten()
+        self.shell_icons
+            .get(&Self::shell_type_icon_key(path))
+            .cloned()
+            .flatten()
     }
 
     #[cfg(target_os = "windows")]
     pub(crate) fn request_shell_type_icon(&mut self, path: &std::path::Path) {
         let key = Self::shell_type_icon_key(path);
-        let per_path = key.to_string_lossy().starts_with("__atlas_shell_icon__") && !key.to_string_lossy().starts_with("__atlas_shell_icon__.");
+        let per_path = key.to_string_lossy().starts_with("__atlas_shell_icon__")
+            && !key.to_string_lossy().starts_with("__atlas_shell_icon__.");
         self.request_shell_icon_tiers(key, path.to_path_buf(), per_path);
     }
 
@@ -375,7 +434,9 @@ impl App {
         run_tmpl: String,
         tools: HashMap<String, PathBuf>,
     ) {
-        if atlas_core::vault::live::is_private(path) { return; }
+        if atlas_core::vault::live::is_private(path) {
+            return;
+        }
         if self.thumb_textures.contains_key(path)
             || self.ext_thumb_inflight.len() >= MAX_EXT_THUMB_INFLIGHT
         {
@@ -399,7 +460,9 @@ impl App {
             }
             let wanted_check = wanted.clone();
             let result = tokio::task::spawn_blocking(move || {
-                if atlas_core::fs::preview::is_cloud_placeholder(&path) { return Ok(None); }
+                if atlas_core::fs::preview::is_cloud_placeholder(&path) {
+                    return Ok(None);
+                }
                 if !wanted_check
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -408,7 +471,9 @@ impl App {
                     return Err(());
                 }
                 #[cfg(target_os = "linux")]
-                if let Some(thumb) = atlas_core::fs::preview::freedesktop_thumbnail(&path, THUMB_MAX_EDGE) {
+                if let Some(thumb) =
+                    atlas_core::fs::preview::freedesktop_thumbnail(&path, THUMB_MAX_EDGE)
+                {
                     return Ok(Some(thumb));
                 }
                 let thumb = atlas_core::ext::runner::run_thumbnail(
@@ -467,7 +532,9 @@ impl App {
         allow_icon: bool,
         visible_only: bool,
     ) {
-        if atlas_core::vault::live::is_private(path) { return; }
+        if atlas_core::vault::live::is_private(path) {
+            return;
+        }
         if self.thumb_textures.contains_key(path)
             || self.ext_thumb_inflight.len() >= MAX_EXT_THUMB_INFLIGHT
         {
@@ -567,7 +634,12 @@ impl App {
 /// RGBA8. Returns an empty vec on any failure (cached as a permanent miss).
 fn decode_thumbnail(path: &std::path::Path, max_edge: u32) -> BgResult {
     if atlas_core::fs::preview::is_cloud_placeholder(path) {
-        return BgResult::GridThumbnailReady { path: path.to_path_buf(), rgba: Vec::new(), width: 0, height: 0 };
+        return BgResult::GridThumbnailReady {
+            path: path.to_path_buf(),
+            rgba: Vec::new(),
+            width: 0,
+            height: 0,
+        };
     }
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() == 0 {
@@ -601,9 +673,7 @@ fn decode_thumbnail(path: &std::path::Path, max_edge: u32) -> BgResult {
     };
 
     #[cfg(target_os = "linux")]
-    let result = result.or_else(|| {
-        atlas_core::fs::preview::freedesktop_thumbnail(path, max_edge)
-    });
+    let result = result.or_else(|| atlas_core::fs::preview::freedesktop_thumbnail(path, max_edge));
 
     match result {
         Some((rgba, width, height)) => BgResult::GridThumbnailReady {

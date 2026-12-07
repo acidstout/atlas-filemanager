@@ -6,6 +6,12 @@ on:
       version:
         type: string
         required: true
+      edition:
+        type: string
+        default: free
+      source-url:
+        type: string
+        default: ''
     outputs:
       version:
         value: ${{ jobs.build.outputs.version }}
@@ -14,22 +20,12 @@ on:
       version:
         description: Version with an entry in CHANGELOG.md (without v)
         required: true
-        default: '0.1.0'
-  pull_request:
-    paths:
-      - '.github/workflows/linux-*'
-      - '.github/workflows/release.yml'
-      - 'packaging/**'
-      - 'scripts/linux*'
-      - 'scripts/test-linux-local.py'
-      - 'scripts/install-linux.sh'
-      - 'scripts/tests/test_linux*'
-      - 'CHANGELOG.md'
-      - 'Cargo.*'
-      - 'rust-toolchain.toml'
-      - 'src/**'
-      - 'crates/**'
-      - 'vendor/**'
+        default: '0.1.5'
+      edition:
+        description: Edition for this build
+        type: choice
+        options: [free, full]
+        default: free
 
 permissions:
   contents: read
@@ -38,6 +34,10 @@ jobs:
   build:
     name: Build Linux x86_64 (glibc 2.35)
     runs-on: ubuntu-22.04
+    env:
+      ATLAS_EDITION: ${{ inputs.edition }}
+      ATLAS_POLAR_ORG_ID: eec2eec8-cbfd-4967-ba65-ca98e824cce0
+      INPUT_SOURCE_URL: ${{ inputs.source-url }}
     outputs:
       version: ${{ steps.metadata.outputs.version }}
       test-matrix: ${{ steps.metadata.outputs.test-matrix }}
@@ -47,21 +47,33 @@ jobs:
         with:
           toolchain: '1.97.1'
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: System dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang g++ pkg-config \
-            libasound2-dev libfontconfig-dev libssl-dev libvulkan1 libxcb1-dev \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends clang g++ pkg-config \
+            libasound2-dev libfontconfig-dev libssl-dev libvulkan-dev libxcb1-dev \
             libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libbz2-dev liblzma-dev \
-            desktop-file-utils appstream squashfs-tools librsvg2-bin
+            desktop-file-utils appstream squashfs-tools librsvg2-bin python3-pil
       - name: Release metadata
         id: metadata
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
+          if [ "$ATLAS_EDITION" != free ] && [ "$ATLAS_EDITION" != full ]; then
+            echo 'Edition must be free or full' >&2
+            exit 1
+          fi
           version="$INPUT_VERSION"
           if [ -z "$version" ]; then
             version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          fi
+          source_url="${INPUT_SOURCE_URL:-https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID}"
+          echo "ATLAS_SOURCE_URL=$source_url" >> "$GITHUB_ENV"
+          if [[ "$source_url" == *'/actions/runs/'* ]]; then
+            export ATLAS_CANDIDATE_URL="$source_url"
+            echo "ATLAS_CANDIDATE_URL=$source_url" >> "$GITHUB_ENV"
           fi
           python3 scripts/linux_release.py metadata --version "$version"
           python3 -c 'import json; print("test-matrix=" + json.dumps(json.load(open("packaging/linux/test-matrix.json"))))' >> "$GITHUB_OUTPUT"
@@ -72,8 +84,13 @@ jobs:
           echo "ATLAS_RELEASES_URL=https://github.com/$GITHUB_REPOSITORY/releases" >> "$GITHUB_ENV"
       - name: Packaging and installer tests
         run: python3 -m unittest discover -s scripts/tests -p 'test_linux*.py' -v
+      - name: Verify desktop notices
+        run: python3 scripts/generate-third-party.py --verify-release --scope desktop
       - name: Build release
-        run: cargo build --release --locked
+        run: |
+          features=()
+          if [ "$ATLAS_EDITION" = free ]; then features=(--features free); fi
+          cargo build --release --locked -p atlas -p atlas-search-service -p atlas-cloud-extension -p atlas-icon-extension "${features[@]}"
       - name: Check ELF portability
         run: |
           target/release/atlas --version
@@ -98,6 +115,13 @@ jobs:
         with:
           name: atlas-linux-x86_64
           path: target/linux-dist/*
+          if-no-files-found: error
+      # Symbols split from the packaged binaries; never shipped, kept for crash stacks.
+      # The name must not match the release job's `atlas-linux-*` download.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debug-symbols-linux-x86_64
+          path: target/linux-release/debug/*.debug
           if-no-files-found: error
 
   native-test:
@@ -153,6 +177,7 @@ jobs:
         run: |
           (cd artifacts && sha256sum --check SHA256SUMS)
           tar -xzf "artifacts/atlas-$ATLAS_VERSION-linux-x86_64.tar.gz" -C /tmp
+          python3 scripts/test-linux-search-service.py "/tmp/atlas-$ATLAS_VERSION-linux-x86_64/bin/atlas-search-service"
           ATLAS_SMOKE_LOG_DIR="$PWD/logs/tarball" xvfb-run -a bash scripts/linux-smoke.sh "/tmp/atlas-$ATLAS_VERSION-linux-x86_64/bin/atlas"
           chmod +x artifacts/*.AppImage
           APPIMAGE_EXTRACT_AND_RUN=1 ATLAS_SMOKE_LOG_DIR="$PWD/logs/appimage" xvfb-run -a bash scripts/linux-smoke.sh "$PWD/artifacts/Atlas-$ATLAS_VERSION-x86_64.AppImage"

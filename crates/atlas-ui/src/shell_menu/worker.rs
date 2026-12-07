@@ -21,8 +21,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, SHBindToObject, SHParseDisplayName,
-    CMF_NORMAL, CMINVOKECOMMANDINFOEX,
+    IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, SHBindToObject, SHBindToParent,
+    SHParseDisplayName, CMF_NORMAL, CMINVOKECOMMANDINFOEX,
 };
 use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
 const CMIC_MASK_PTINVOKE: u32 = 0x2000_0000;
 
-use super::enumerate::walk_menu;
+use super::enumerate::{walk_menu, ID_FIRST, ID_LAST};
 use super::{NativeMenuItem, ShellMenuEvent, ShellMenuRequest, WM_ATLAS_SHELLMENU};
 
 /// The live shell context menu and its backing COM objects. `Drop` frees the
@@ -71,7 +71,7 @@ thread_local! {
 fn push_event(ev: ShellMenuEvent) {
     WORKER.with(|w| {
         if let Some(ws) = w.borrow().as_ref() {
-            if let Ok(mut q) = ws.events.lock() {
+            if let Some(mut q) = ws.events.lock().or_else(atlas_model::sync::recover).ok() {
                 q.push(ev);
                 crate::ui_wake::wake();
             }
@@ -184,10 +184,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 unsafe fn drain_requests(hwnd: HWND) {
     loop {
         let req = WORKER.with(|w| {
-            w.borrow()
-                .as_ref()
-                .and_then(|ws| {
-                    ws.requests.lock().ok().and_then(|mut q| {
+            w.borrow().as_ref().and_then(|ws| {
+                ws.requests
+                    .lock()
+                    .or_else(atlas_model::sync::recover)
+                    .ok()
+                    .and_then(|mut q| {
                         // Real requests jump ahead of background prewarming.
                         let pos = q
                             .iter()
@@ -195,10 +197,20 @@ unsafe fn drain_requests(hwnd: HWND) {
                             .unwrap_or(0);
                         q.remove(pos)
                     })
-                })
+            })
         });
         let Some(req) = req else { break };
-        process(hwnd, req);
+        // Runs inside the wndproc, where an escaping panic always aborts. A
+        // misbehaving shell extension costs one menu, not the process.
+        let build_id = match &req {
+            ShellMenuRequest::Build { id, .. } => Some(*id),
+            _ => None,
+        };
+        let outcome =
+            atlas_core::util::guard::contain("shell-menu", || unsafe { process(hwnd, req) });
+        if let (Err(_), Some(id)) = (outcome, build_id) {
+            push_event(ShellMenuEvent::Built { id, items: vec![] });
+        }
     }
 }
 
@@ -262,20 +274,23 @@ unsafe fn build_menu(
     if paths.is_empty() {
         return None;
     }
-    let parent = paths[0].parent()?;
-    // All paths must share this parent (the caller groups them).
-    if paths.iter().any(|p| p.parent() != Some(parent)) {
-        return None;
-    }
-
-    let icm = acquire_context_menu(hwnd, parent, paths).ok()?;
+    let icm = if paths.len() == 1 && paths[0].parent().is_none() {
+        // Drive roots (e.g. `E:\`) have no filesystem parent; bind through
+        // `SHBindToParent` (Computer / This PC) to obtain native drive verbs.
+        acquire_drive_context_menu(hwnd, &paths[0]).ok()?
+    } else {
+        let parent = paths[0].parent()?;
+        // All paths must share this parent (the caller groups them).
+        if paths.iter().any(|p| p.parent() != Some(parent)) {
+            return None;
+        }
+        acquire_context_menu(hwnd, parent, paths).ok()?
+    };
     let icm2 = icm.cast::<IContextMenu2>().ok();
     let icm3 = icm.cast::<IContextMenu3>().ok();
 
     use windows::Win32::UI::WindowsAndMessaging::CreatePopupMenu;
     let hmenu = CreatePopupMenu().ok()?;
-    const ID_FIRST: u32 = 1;
-    const ID_LAST: u32 = 0x7FFF;
     let hr = icm.QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, CMF_NORMAL);
     if hr.is_err() {
         let _ = DestroyMenu(hmenu);
@@ -295,6 +310,37 @@ unsafe fn build_menu(
         },
         items,
     ))
+}
+
+/// `SHParseDisplayName(drive_root)` → `SHBindToParent` (`This PC`) →
+/// `GetUIObjectOf(IContextMenu)` so drive roots surface native Windows verbs
+/// (BitLocker, Defender Scan, Rename, etc.).
+unsafe fn acquire_drive_context_menu(
+    hwnd: HWND,
+    drive_root: &Path,
+) -> windows::core::Result<IContextMenu> {
+    let root_wide = to_wide(drive_root.as_os_str());
+    let mut full_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    SHParseDisplayName(
+        PCWSTR(root_wide.as_ptr()),
+        None,
+        &mut full_pidl,
+        0,
+        None,
+    )?;
+    let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    let parent_res: windows::core::Result<IShellFolder> =
+        SHBindToParent(full_pidl, Some(&mut child_pidl));
+    let icm = match parent_res {
+        Ok(folder) if !child_pidl.is_null() => {
+            let apidl = [child_pidl as *const ITEMIDLIST];
+            folder.GetUIObjectOf(hwnd, &apidl, None)
+        }
+        Ok(_) => Err(windows::core::Error::from_win32()),
+        Err(err) => Err(err),
+    };
+    CoTaskMemFree(Some(full_pidl as *const c_void));
+    icm
 }
 
 /// `SHParseDisplayName(parent)` → `IShellFolder`, parse each child name relative
@@ -420,6 +466,11 @@ unsafe fn invoke(_hwnd: HWND, id: u64, item_id: u32, screen_pt: (i32, i32)) -> R
         return Err("menú expirado".into());
     };
 
+    // A wrapped/truncated offset would run a *different* command, and an
+    // offset > 0xFFFF is read by handlers as a string-verb pointer (AV).
+    if item_id > ID_LAST - ID_FIRST {
+        return Err("comando fuera de rango".into());
+    }
     let verb = make_int_resource(item_id); // command id, not a string verb
     let pt = POINT {
         x: screen_pt.0,
@@ -440,8 +491,9 @@ unsafe fn invoke(_hwnd: HWND, id: u64, item_id: u32, screen_pt: (i32, i32)) -> R
 }
 
 /// `MAKEINTRESOURCE(id)`: the low word of a pointer is the command offset.
+/// Callers must range-check `id` first (see `invoke`).
 fn make_int_resource(id: u32) -> usize {
-    (id & 0xFFFF) as usize
+    id as usize
 }
 
 /// UTF-16, NUL-terminated, for Win32 wide-string args.

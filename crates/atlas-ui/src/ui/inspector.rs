@@ -19,7 +19,7 @@ use crate::app::App;
 use crate::input::action::Action;
 use crate::ui::drag::FileDragSource as _;
 use crate::ui::glass::{backdrop_tint, layer_color, GlassExt};
-use crate::ui::icons::{file_type_icon, icon, AtlasIcon};
+use crate::ui::icons::{icon, AtlasIcon};
 use crate::ui::root::DraggedFiles;
 use atlas_core::util::display::{format_date, format_size};
 use atlas_model::file_entry::FileKind;
@@ -55,7 +55,7 @@ pub(crate) struct InspectorHost {
 }
 
 impl InspectorHost {
-    pub(crate) fn new(app: Entity<App>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(app: Entity<App>, initial_fp: u64, cx: &mut Context<Self>) -> Self {
         cx.observe(&app, |this: &mut Self, app, cx| {
             if this.is_rendering {
                 return;
@@ -72,7 +72,7 @@ impl InspectorHost {
         .detach();
         Self {
             app: app.downgrade(),
-            fingerprint: 0,
+            fingerprint: initial_fp,
             is_rendering: false,
         }
     }
@@ -82,13 +82,19 @@ impl Render for InspectorHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.is_rendering = true;
         let el = match self.app.upgrade() {
-            Some(app) => app.update(cx, |app, cx| {
-                app.pending_drag_hover_targets.retain(|target| {
-                    !matches!(target.id, crate::ui::drag_hover::DragHoverId::Inspector(_))
+            Some(app) => {
+                let (el, fp) = app.update(cx, |app, cx| {
+                    app.pending_drag_hover_targets.retain(|target| {
+                        !matches!(target.id, crate::ui::drag_hover::DragHoverId::Inspector(_))
+                    });
+                    crate::perf::count("render.inspector_body");
+                    let el = app.render_inspector(window, cx);
+                    let fp = preview_fingerprint(app);
+                    (el, fp)
                 });
-                crate::perf::count("render.inspector_body");
-                app.render_inspector(window, cx)
-            }),
+                self.fingerprint = fp;
+                el
+            }
             None => div().into_any_element(),
         };
         self.is_rendering = false;
@@ -332,7 +338,8 @@ impl App {
             return host.clone();
         }
         let app = cx.entity();
-        let host = cx.new(|cx| InspectorHost::new(app, cx));
+        let initial_fp = preview_fingerprint(self);
+        let host = cx.new(|cx| InspectorHost::new(app, initial_fp, cx));
         self.inspector_host = Some(host.clone());
         host
     }
@@ -565,7 +572,9 @@ impl App {
 
     pub(crate) fn load_preview_gpui(&mut self, tab: TileId, path: PathBuf) {
         #[cfg(feature = "provider-host")]
-        if self.load_cloud_preview_for_selection() { return; }
+        if self.load_cloud_preview_for_selection() {
+            return;
+        }
         if self.state.preview.paths.get(&tab).map(PathBuf::as_path) == Some(path.as_path()) {
             return;
         }
@@ -584,7 +593,9 @@ impl App {
         self.state.preview.multi.remove(&tab);
         let tx = self.tx.clone();
         if atlas_core::vault::live::is_private(&path) {
-            self.rt.spawn(async move { atlas_core::fs::preview::load_preview(tab, path, tx).await; });
+            self.rt.spawn(async move {
+                atlas_core::fs::preview::load_preview(tab, path, tx).await;
+            });
             return;
         }
         if atlas_core::fs::preview::is_cloud_placeholder(&path) {
@@ -661,7 +672,9 @@ impl App {
                     let p = path.clone();
                     let fast = tokio::task::spawn_blocking(move || {
                         let probe_path = p.clone();
-                        let probe = std::thread::spawn(move || atlas_core::fs::preview::video_exif(&probe_path));
+                        let probe = std::thread::spawn(move || {
+                            atlas_core::fs::preview::video_exif(&probe_path)
+                        });
                         let thumb = crate::shell_thumb::shell_thumbnail(&p, 1024);
                         (thumb, probe.join().unwrap_or_default())
                     })
@@ -676,7 +689,11 @@ impl App {
                             original_height: height,
                             exif,
                         };
-                        let _ = tx.send(atlas_model::app_state::BgResult::PreviewReady { tab, path, result });
+                        let _ = tx.send(atlas_model::app_state::BgResult::PreviewReady {
+                            tab,
+                            path,
+                            result,
+                        });
                     } else {
                         atlas_core::fs::preview::load_preview(tab, path, tx).await;
                     }
@@ -827,7 +844,7 @@ impl App {
     }
 
     /// Toggle the expanded (near-full-window) preview for the focused tab. Bound to
-    /// Space. Resets zoom/pan so the new size starts fitted.
+    /// Expands/collapses the preview and resets zoom/pan to fit its new size.
     pub(crate) fn toggle_preview_expanded(&mut self) {
         let tab = self.state.focused_tile;
         let v = self.preview_view.entry(tab).or_default();
@@ -915,13 +932,18 @@ impl App {
             },
             |entry| entry.name.clone(),
         );
-        let locked_path = paths.first().filter(|path| paths.len() == 1 && atlas_core::vault::is_private_path(path)).cloned();
+        let locked_path = paths
+            .first()
+            .filter(|path| paths.len() == 1 && atlas_core::vault::is_private_path(path))
+            .cloned();
         let subtitle = if locked_path.is_some() {
             rust_i18n::t!("vault_locked_subtitle").to_string()
-        } else { preview_summary(
-            &summary,
-            self.state.preview.results.get(&self.state.focused_tile),
-        ) };
+        } else {
+            preview_summary(
+                &summary,
+                self.state.preview.results.get(&self.state.focused_tile),
+            )
+        };
         // Quick Look-style header: the title leads; actions stay quiet until the
         // panel is hovered so they never compete with the window caption buttons.
         let mut actions = h_flex()
@@ -1010,7 +1032,8 @@ impl App {
             .min_h(px(0.))
             .overflow_hidden()
             .text_color(fg)
-            .when(is_glass, |s| s.glass_surface(panel_bg))
+            // Glass: the preview sits directly on the blurred window canvas.
+            .when(is_glass, |s| s.bg(gpui::transparent_black()))
             .when(!is_glass, |s| s.bg(panel_bg).rounded(px(8.)))
             .px_3()
             .py_3()
@@ -1027,7 +1050,9 @@ impl App {
             })
             .child(header);
         if let Some(path) = locked_path {
-            return panel.child(self.render_locked_vault_preview(path, cx)).into_any_element();
+            return panel
+                .child(self.render_locked_vault_preview(path, cx))
+                .into_any_element();
         }
         if summary.count == 0 {
             return panel
@@ -1070,7 +1095,10 @@ impl App {
                 .child(body),
         );
         // Always reserve a reachable footer for tags; details never push it offscreen.
-        let tags = if paths.iter().any(|path| atlas_core::vault::live::is_private(path)) {
+        let tags = if paths
+            .iter()
+            .any(|path| atlas_core::vault::live::is_private(path))
+        {
             div().into_any_element()
         } else if summary.count > 1 {
             self.render_multi_tags(&paths, muted, cx)
@@ -1103,7 +1131,10 @@ impl App {
                                 .small()
                                 .compact()
                                 .ghost()
-                                .map(|b| { use gpui_component::Selectable as _; b.selected(self.preview_view_for_focused().details_open) })
+                                .map(|b| {
+                                    use gpui_component::Selectable as _;
+                                    b.selected(self.preview_view_for_focused().details_open)
+                                })
                                 .tooltip(rust_i18n::t!("inspector_details").to_string())
                                 .child(
                                     gpui_component::Icon::new(gpui_component::IconName::Info)
@@ -1466,7 +1497,10 @@ impl App {
         muted: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if paths.iter().any(|path| atlas_core::vault::live::is_private(path)) {
+        if paths
+            .iter()
+            .any(|path| atlas_core::vault::live::is_private(path))
+        {
             return div().into_any_element();
         }
         gpui_component::button::Button::new("preview-add-tag")
@@ -1911,7 +1945,11 @@ impl App {
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(cell(index_w, String::new(), muted));
             for (col, width) in widths.iter().enumerate() {
-                row = row.child(cell(*width, headers.get(col).cloned().unwrap_or_default(), fg));
+                row = row.child(cell(
+                    *width,
+                    headers.get(col).cloned().unwrap_or_default(),
+                    fg,
+                ));
             }
             table = table.child(row);
         }
@@ -1923,7 +1961,11 @@ impl App {
                 .when(i % 2 == 1, |s| s.bg(stripe))
                 .child(cell(index_w, (i + 1).to_string(), muted));
             for (col, width) in widths.iter().enumerate() {
-                row = row.child(cell(*width, cells.get(col).cloned().unwrap_or_default(), fg));
+                row = row.child(cell(
+                    *width,
+                    cells.get(col).cloned().unwrap_or_default(),
+                    fg,
+                ));
             }
             table = table.child(row);
         }
@@ -2179,7 +2221,12 @@ impl App {
 
     /// Ask for the thumbnails of the folder's image/video files (the ring cards).
     fn request_dir_ring_thumbnails(&mut self, paths: &[PathBuf]) {
-        if let Ok(mut wanted) = self.thumb_wanted.lock() {
+        if let Some(mut wanted) = self
+            .thumb_wanted
+            .lock()
+            .or_else(atlas_model::sync::recover)
+            .ok()
+        {
             wanted.extend(paths.iter().cloned());
         }
         for path in paths {
@@ -2230,13 +2277,25 @@ impl App {
         let archive = container
             .as_deref()
             .is_some_and(atlas_core::fs::archive::is_archive_path);
-        let (dirs, files) = entries.iter().fold((0, 0), |(d, f), e| {
-            if e.is_dir { (d + 1, f) } else { (d, f + 1) }
-        });
+        let (dirs, files) =
+            entries.iter().fold(
+                (0, 0),
+                |(d, f), e| {
+                    if e.is_dir {
+                        (d + 1, f)
+                    } else {
+                        (d, f + 1)
+                    }
+                },
+            );
         let (total_count, total_size) = (*total_count, *total_size);
         let mut hero = Vec::new();
         if let Some(container) = container.as_ref() {
-            let kind = if archive { FileKind::File } else { FileKind::Dir };
+            let kind = if archive {
+                FileKind::File
+            } else {
+                FileKind::Dir
+            };
             let extension = archive.then(|| {
                 container
                     .extension()
@@ -2251,14 +2310,24 @@ impl App {
         }
         for e in entries.iter().filter(|e| !e.is_dir).take(2) {
             hero.push(HeroItem::Icon {
-                path: if archive { PathBuf::new() } else { e.path.clone() },
+                path: if archive {
+                    PathBuf::new()
+                } else {
+                    e.path.clone()
+                },
                 kind: FileKind::File,
                 extension: e.extension.clone(),
             });
         }
-        // Only real thumbnails are shown; with none there is no hero at all.
+        // Only real thumbnails are shown; while media thumbnails are still
+        // loading, reserve the exact ring footprint so the stats and list do
+        // not jump downward by 236 px when the first thumbnail arrives.
         let hero = if ring_cards.is_empty() {
-            None
+            if media.is_empty() {
+                None
+            } else {
+                Some(div().w(px(236.)).h(px(236.)).mx_auto().into_any_element())
+            }
         } else {
             let key = container.clone().unwrap_or_default();
             let ring = crate::ui::dir_ring::ensure(&mut self.dir_ring, cx);
@@ -2306,7 +2375,15 @@ impl App {
                                     .h(px(14.))
                                     .flex_none()
                                     .into_any_element(),
-                                None => file_type_icon(&row_kind, e.extension.as_deref(), 14.0),
+                                // Cache variant follows light/dark surfaces.
+                                None => gpui::img(
+                                    self.liquid_glass_icon(&row_kind, e.extension.as_deref())
+                                        .for_size(14.0),
+                                )
+                                .w(px(14.))
+                                .h(px(14.))
+                                .flex_none()
+                                .into_any_element(),
                             },
                         ),
                     )
@@ -2336,7 +2413,9 @@ impl App {
                             });
                         }
                     })
-                    .when(!archive, |row| row.on_file_drag_anchor(view.clone(), path.clone()))
+                    .when(!archive, |row| {
+                        row.on_file_drag_anchor(view.clone(), path.clone())
+                    })
                     .when(is_dir && !archive, {
                         let nav_path = path.clone();
                         let dest = match self.folder_drop_command(tab, &path) {
@@ -2451,7 +2530,10 @@ impl App {
             let key = PathBuf::from(format!(
                 "multi:{}:{}",
                 summary.count,
-                textures.first().map(|(p, _)| p.display().to_string()).unwrap_or_default()
+                textures
+                    .first()
+                    .map(|(p, _)| p.display().to_string())
+                    .unwrap_or_default()
             ));
             let ring = crate::ui::dir_ring::ensure(&mut self.dir_ring, cx);
             ring.update(cx, |ring, _| ring.set_items(&key, cards));
@@ -2462,8 +2544,16 @@ impl App {
             .saturating_sub(summary.dir_count + summary.image_count);
         let stats = self.stat_row(
             [
-                (AtlasIcon::Folder, summary.dir_count, "inspector_kind_folders"),
-                (AtlasIcon::Image, summary.image_count, "inspector_kind_images"),
+                (
+                    AtlasIcon::Folder,
+                    summary.dir_count,
+                    "inspector_kind_folders",
+                ),
+                (
+                    AtlasIcon::Image,
+                    summary.image_count,
+                    "inspector_kind_images",
+                ),
                 (AtlasIcon::File, others, "inspector_kind_files"),
             ],
             None,
@@ -2525,11 +2615,9 @@ impl App {
                     .border_color(border.opacity(0.25))
                     .overflow_y_scroll()
                     .child(v_flex().children(rows).when(hidden > 0, |list| {
-                        list.child(
-                            div().px_2().pt_1().text_xs().text_color(muted).child(
-                                rust_i18n::t!("inspector_more_items", count = hidden).to_string(),
-                            ),
-                        )
+                        list.child(div().px_2().pt_1().text_xs().text_color(muted).child(
+                            rust_i18n::t!("inspector_more_items", count = hidden).to_string(),
+                        ))
                     })),
             )
             .into_any_element()
@@ -2619,26 +2707,25 @@ impl App {
                 stack = stack.child(back);
                 continue;
             }
-            stack = stack.child(
-                back.cursor_pointer()
-                    .hover(|s| s.opacity(1.))
-                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                        app.update(cx, |this, cx| {
-                            let tab = this.state.focused_tile;
-                            let view = this.preview_view.entry(tab).or_default();
-                            if view.stack_dx.abs() >= 4. {
-                                // A swipe that ends over a peeking card is still a swipe.
-                                finish_stack_swipe(this, n, cx);
-                                return;
-                            }
-                            view.stack_index = step_index(view.stack_index, step, n);
-                            view.stack_drag = None;
-                            view.stack_dx = 0.;
-                            cx.notify();
-                        });
-                        cx.stop_propagation();
-                    }),
-            );
+            stack = stack.child(back.cursor_pointer().hover(|s| s.opacity(1.)).on_mouse_up(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    app.update(cx, |this, cx| {
+                        let tab = this.state.focused_tile;
+                        let view = this.preview_view.entry(tab).or_default();
+                        if view.stack_dx.abs() >= 4. {
+                            // A swipe that ends over a peeking card is still a swipe.
+                            finish_stack_swipe(this, n, cx);
+                            return;
+                        }
+                        view.stack_index = step_index(view.stack_index, step, n);
+                        view.stack_drag = None;
+                        view.stack_dx = 0.;
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                },
+            ));
         }
         let lift = (dx.abs() / 160.).min(1.);
         stack = stack.child(
@@ -2665,7 +2752,10 @@ impl App {
         let n = hero.len();
         let view = self.preview_view_for_focused();
         let front = if n == 0 { 0 } else { view.stack_index % n };
-        let caption = hero.get(front).map(|(_, name)| name.clone()).unwrap_or_default();
+        let caption = hero
+            .get(front)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_default();
         let (items, _): (Vec<HeroItem>, Vec<String>) = hero.into_iter().unzip();
         let stack = self.stack_hero(&items, front, view.stack_dx, true, muted, cx);
         let app = cx.entity();
@@ -2704,7 +2794,8 @@ impl App {
                                 view.stack_drag = None;
                                 view.stack_dx = 0.;
                             } else {
-                                view.stack_dx = (f32::from(event.position.x) - start).clamp(-120., 120.);
+                                view.stack_dx =
+                                    (f32::from(event.position.x) - start).clamp(-120., 120.);
                             }
                             cx.notify();
                         });
@@ -2810,10 +2901,16 @@ impl App {
 
     /// Summary for the browsed folder when nothing is selected.
     fn folder_summary(&self) -> Option<SelectionSummary> {
-        let path = self.state.active_tab_data()?.location.fs_dir()?.to_path_buf();
-        let name = path
-            .file_name()
-            .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let path = self
+            .state
+            .active_tab_data()?
+            .location
+            .fs_dir()?
+            .to_path_buf();
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         Some(SelectionSummary {
             count: 1,
             dir_count: 1,

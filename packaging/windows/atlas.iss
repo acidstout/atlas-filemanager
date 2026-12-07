@@ -44,10 +44,14 @@ Name: "launch"; Description: "Launch Atlas after install"; GroupDescription: "Fi
 
 [Files]
 Source: "..\..\target\release\atlas.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\windows-runtime\*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\windows-runtime\MICROSOFT-RUNTIME*"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\atlas-cloud-extension.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\atlas-icon-extension.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\legal\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\..\target\installer\SOURCE-CODE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\packaging\windows\msix\RCLONE-THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\crates\atlas-core\vendor\unrar-bin\UnRAR.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\extensions\cloud\rclone.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\extensions\cloud\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; DestName: "CLOUD-THIRD-PARTY-NOTICES.txt"; Flags: ignoreversion
@@ -74,6 +78,7 @@ Filename: "{app}\atlas.exe"; Description: "Launch Atlas"; Flags: nowait postinst
 
 [UninstallRun]
 Filename: "{app}\atlas-search-service.exe"; Parameters: "--uninstall"; Flags: runhidden
+Filename: "{app}\atlas.exe"; Parameters: "--atlas-restore-win-e"; Flags: runhidden; RunOnceId: "RestoreWinE"
 
 
 [Code]

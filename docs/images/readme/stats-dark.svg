@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="410" viewBox="0 0 920 410" fill="none">
+  <defs>
+    <linearGradient id="st-a-dark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#d12121"/>
+      <stop offset="0.55" stop-color="#ff5a1f"/>
+      <stop offset="1" stop-color="#ff9a5c"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Left: Startup dial (no background box) -->
+  <text x="148" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#e6edf3" text-anchor="middle">Startup, measured</text>
+  <text x="148" y="50" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e" text-anchor="middle">Windows 11 · local NVMe</text>
+
+  <line x1="68.3" y1="212.0" x2="57.9" y2="218.0" stroke="#8b949e" stroke-width="1.5" stroke-linecap="round"/><line x1="59.2" y1="207.4" x2="53.7" y2="210.0" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="55.9" y1="199.5" x2="50.3" y2="201.6" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="53.3" y1="191.4" x2="47.5" y2="192.9" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="51.5" y1="183.0" x2="45.6" y2="184.1" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="50.4" y1="174.5" x2="44.4" y2="175.1" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="50.0" y1="166.0" x2="44.0" y2="166.0" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="50.4" y1="157.5" x2="44.4" y2="156.9" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="57.4" y1="150.0" x2="45.6" y2="147.9" stroke="#8b949e" stroke-width="1.5" stroke-linecap="round"/><line x1="53.3" y1="140.6" x2="47.5" y2="139.1" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="55.9" y1="132.5" x2="50.3" y2="130.4" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="59.2" y1="124.6" x2="53.7" y2="122.0" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="63.1" y1="117.0" x2="57.9" y2="114.0" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="67.7" y1="109.8" x2="62.8" y2="106.3" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="72.9" y1="103.0" x2="68.3" y2="99.2" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="78.7" y1="96.7" x2="74.5" y2="92.5" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="88.9" y1="95.5" x2="81.2" y2="86.3" stroke="#8b949e" stroke-width="1.5" stroke-linecap="round"/><line x1="91.8" y1="85.7" x2="88.3" y2="80.8" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="99.0" y1="81.1" x2="96.0" y2="75.9" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="106.6" y1="77.2" x2="104.0" y2="71.7" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="114.5" y1="73.9" x2="112.4" y2="68.3" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="122.6" y1="71.3" x2="121.1" y2="65.5" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="131.0" y1="69.5" x2="129.9" y2="63.6" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="139.5" y1="68.4" x2="138.9" y2="62.4" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="148.0" y1="74.0" x2="148.0" y2="62.0" stroke="#8b949e" stroke-width="1.5" stroke-linecap="round"/><line x1="156.5" y1="68.4" x2="157.1" y2="62.4" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="165.0" y1="69.5" x2="166.1" y2="63.6" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="173.4" y1="71.3" x2="174.9" y2="65.5" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="181.5" y1="73.9" x2="183.6" y2="68.3" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="189.4" y1="77.2" x2="192.0" y2="71.7" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="197.0" y1="81.1" x2="200.0" y2="75.9" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="204.2" y1="85.7" x2="207.7" y2="80.8" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="207.1" y1="95.5" x2="214.8" y2="86.3" stroke="#8b949e" stroke-width="1.5" stroke-linecap="round"/><line x1="217.3" y1="96.7" x2="221.5" y2="92.5" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="223.1" y1="103.0" x2="227.7" y2="99.2" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="228.3" y1="109.8" x2="233.2" y2="106.3" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="232.9" y1="117.0" x2="238.1" y2="114.0" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="236.8" y1="124.6" x2="242.3" y2="122.0" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="240.1" y1="132.5" x2="245.7" y2="130.4" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="242.7" y1="140.6" x2="248.5" y2="139.1" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="238.6" y1="150.0" x2="250.4" y2="147.9" stroke="#8b949e" stroke-width="1.5" stroke-linecap="round"/><line x1="245.6" y1="157.5" x2="251.6" y2="156.9" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="246.0" y1="166.0" x2="252.0" y2="166.0" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="245.6" y1="174.5" x2="251.6" y2="175.1" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="244.5" y1="183.0" x2="250.4" y2="184.1" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="242.7" y1="191.4" x2="248.5" y2="192.9" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="240.1" y1="199.5" x2="245.7" y2="201.6" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="236.8" y1="207.4" x2="242.3" y2="210.0" stroke="rgba(255,255,255,0.12)" stroke-width="1" stroke-linecap="round"/><line x1="227.7" y1="212.0" x2="238.1" y2="218.0" stroke="#8b949e" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M 57.9 218.0 A 104 104 0 0 1 47.1 191.2" stroke="#ff5a1f" stroke-width="3.5" stroke-linecap="round"/>
+  <line x1="148" y1="166" x2="74.3" y2="184.4" stroke="#ff5a1f" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="148" cy="166" r="4.5" fill="#161b22" stroke="#ff5a1f" stroke-width="2"/>
+
+  <text x="50" y="244" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#6e7681" text-anchor="middle">0 s</text>
+  <text x="246" y="244" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#6e7681" text-anchor="middle">4 s</text>
+
+  <text x="148" y="218" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="44" font-weight="700" fill="#e6edf3" text-anchor="middle" letter-spacing="-1.6">53<tspan font-size="19" font-weight="500" fill="#8b949e"> ms</tspan></text>
+  <text x="148" y="241" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e" text-anchor="middle">warm first render</text>
+
+  <line x1="36" y1="274" x2="260" y2="274" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+  <text x="88" y="298" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#e6edf3" text-anchor="middle">97 ms</text>
+  <text x="88" y="315" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e" text-anchor="middle">full window</text>
+  <line x1="148" y1="284" x2="148" y2="318" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+  <text x="208" y="298" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#e6edf3" text-anchor="middle">155 ms</text>
+  <text x="208" y="315" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e" text-anchor="middle">cold launch</text>
+
+  <!-- Vertical separator -->
+  <line x1="302" y1="18" x2="302" y2="332" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
+
+  <!-- Right: Explorer comparison -->
+  <text x="336" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#e6edf3">Atlas vs. Windows Explorer</text>
+  <text x="336" y="50" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Medians across 3–5 runs (shorter bar is faster)</text>
+
+  <circle cx="718" cy="28" r="4" fill="#ff5a1f"/>
+  <text x="728" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Atlas</text>
+  <circle cx="780" cy="28" r="4" fill="#3b434d" opacity="0.75"/>
+  <text x="790" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Windows Explorer</text>
+
+  
+    <text x="336" y="90" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e6edf3">Open 100,000-file folder</text>
+    <text x="336" y="107" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Atlas 48 ms  ·  Explorer 5,000 ms+</text>
+    <rect x="562" y="82" width="248" height="8" rx="4" fill="rgba(255,255,255,0.08)"/>
+    <rect x="562" y="82" width="12" height="8" rx="4" fill="url(#st-a-dark)"/>
+    <rect x="562" y="96" width="248" height="8" rx="4" fill="#3b434d" opacity="0.55"/>
+    <text x="900" y="99" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#ff5a1f" text-anchor="end" letter-spacing="-0.4">100×+</text>
+    <line x1="336" y1="120" x2="900" y2="120" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+    <text x="336" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e6edf3">Same-volume move (128 MiB)</text>
+    <text x="336" y="161" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Atlas 0.45 ms  ·  Explorer 12.6 ms</text>
+    <rect x="562" y="136" width="248" height="8" rx="4" fill="rgba(255,255,255,0.08)"/>
+    <rect x="562" y="136" width="12" height="8" rx="4" fill="url(#st-a-dark)"/>
+    <rect x="562" y="150" width="248" height="8" rx="4" fill="#3b434d" opacity="0.55"/>
+    <text x="900" y="153" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#ff5a1f" text-anchor="end" letter-spacing="-0.4">28×</text>
+    <line x1="336" y1="174" x2="900" y2="174" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+    <text x="336" y="198" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e6edf3">Copy 2,000 small files (4 KiB)</text>
+    <text x="336" y="215" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Atlas 356 ms  ·  Explorer 1,979 ms</text>
+    <rect x="562" y="190" width="248" height="8" rx="4" fill="rgba(255,255,255,0.08)"/>
+    <rect x="562" y="190" width="45" height="8" rx="4" fill="url(#st-a-dark)"/>
+    <rect x="562" y="204" width="248" height="8" rx="4" fill="#3b434d" opacity="0.55"/>
+    <text x="900" y="207" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#ff5a1f" text-anchor="end" letter-spacing="-0.4">5.6×</text>
+    <line x1="336" y1="228" x2="900" y2="228" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+    <text x="336" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e6edf3">Fast delete (2,000 files)</text>
+    <text x="336" y="269" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Atlas 119 ms  ·  Explorer 617 ms</text>
+    <rect x="562" y="244" width="248" height="8" rx="4" fill="rgba(255,255,255,0.08)"/>
+    <rect x="562" y="244" width="47" height="8" rx="4" fill="url(#st-a-dark)"/>
+    <rect x="562" y="258" width="248" height="8" rx="4" fill="#3b434d" opacity="0.55"/>
+    <text x="900" y="261" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#ff5a1f" text-anchor="end" letter-spacing="-0.4">5.2×</text>
+    <line x1="336" y1="282" x2="900" y2="282" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+    <text x="336" y="306" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e6edf3">Copy 128 MiB file (3.36 GB/s)</text>
+    <text x="336" y="323" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#8b949e">Atlas 38 ms  ·  Explorer 67 ms</text>
+    <rect x="562" y="298" width="248" height="8" rx="4" fill="rgba(255,255,255,0.08)"/>
+    <rect x="562" y="298" width="139" height="8" rx="4" fill="url(#st-a-dark)"/>
+    <rect x="562" y="312" width="248" height="8" rx="4" fill="#3b434d" opacity="0.55"/>
+    <text x="900" y="315" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#ff5a1f" text-anchor="end" letter-spacing="-0.4">1.8×</text>
+    
+
+  <!-- Footer key stats hairline -->
+  <line x1="20" y1="354" x2="900" y2="354" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
+  <text x="125" y="380" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#e6edf3" text-anchor="middle">37 ms</text>
+  <text x="125" y="397" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e" text-anchor="middle">NtQueryDirectoryFile (100k)</text>
+
+  <text x="355" y="380" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#e6edf3" text-anchor="middle">~5 ms</text>
+  <text x="355" y="397" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e" text-anchor="middle">O(1) virtualized GPU frame</text>
+
+  <text x="585" y="380" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#e6edf3" text-anchor="middle">9 ms</text>
+  <text x="585" y="397" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e" text-anchor="middle">Indexed fuzzy search</text>
+
+  <text x="805" y="380" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#e6edf3" text-anchor="middle">3.36 GB/s</text>
+  <text x="805" y="397" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e" text-anchor="middle">Sustained file transfer</text>
+</svg>

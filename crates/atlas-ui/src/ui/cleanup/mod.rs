@@ -59,7 +59,11 @@ impl CatState {
             .sum()
     }
     fn files(&self) -> usize {
-        self.snaps.iter().flatten().map(|s| s.reclaimable.len()).sum()
+        self.snaps
+            .iter()
+            .flatten()
+            .map(|s| s.reclaimable.len())
+            .sum()
     }
 }
 
@@ -261,7 +265,7 @@ impl CleanupPanel {
                 let roots: Vec<_> = c
                     .roots
                     .into_iter()
-                    .filter(|r| r.starts_with(&self.volume))
+                    .filter(|r| atlas_core::cleanup::on_volume(r, &self.volume))
                     .collect();
                 (!roots.is_empty()).then(|| CatState {
                     key: c.key,
@@ -307,7 +311,8 @@ impl CleanupPanel {
                                 panel.cats[ci].snaps[ri] = Some(Arc::new(snapshot));
                                 panel.cat_pending = panel.cat_pending.saturating_sub(1);
                                 if panel.cat_pending == 0 {
-                                    let files = panel.cats.iter().map(CatState::files).sum::<usize>();
+                                    let files =
+                                        panel.cats.iter().map(CatState::files).sum::<usize>();
                                     panel.snapshot = Arc::new(DiskSnapshot {
                                         generation,
                                         root: panel.volume.clone(),
@@ -364,25 +369,35 @@ impl CleanupPanel {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    jobs.into_iter()
-                        .filter_map(|(root, paths)| {
-                            let candidates = atlas_core::cleanup::inspect_candidates(&paths);
-                            (!candidates.is_empty()).then(|| {
-                                atlas_core::cleanup::prepare_plan_in(volume.clone(), root, candidates)
-                            })
-                        })
-                        .collect::<std::io::Result<Vec<_>>>()
+                    // One plan per PLAN_LIMIT files, so a large developer cache is
+                    // cleaned in parts; a root that fails does not stop the others.
+                    let mut plans = Vec::new();
+                    let mut error = None;
+                    for (root, paths) in jobs {
+                        let candidates = atlas_core::cleanup::inspect_candidates(&paths);
+                        for part in candidates.chunks(atlas_core::cleanup::PLAN_LIMIT) {
+                            match atlas_core::cleanup::prepare_plan_in(
+                                volume.clone(),
+                                root.clone(),
+                                part.to_vec(),
+                            ) {
+                                Ok(plan) => plans.push(plan),
+                                Err(e) => error = error.or_else(|| Some(e.to_string())),
+                            }
+                        }
+                    }
+                    (plans, error)
                 })
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.preparing = false;
-                match outcome {
-                    Ok(mut plans) if !plans.is_empty() => {
-                        panel.review = Some(plans.remove(0));
-                        panel.plans = plans;
-                    }
-                    Ok(_) => panel.error = Some("cleanup_unavailable".into()),
-                    Err(e) => panel.error = Some(e.to_string()),
+                let (mut plans, error) = outcome;
+                if plans.is_empty() {
+                    panel.error = Some(error.unwrap_or_else(|| "cleanup_unavailable".into()));
+                } else {
+                    panel.error = error;
+                    panel.review = Some(plans.remove(0));
+                    panel.plans = plans;
                 }
                 cx.notify();
             });
@@ -413,7 +428,9 @@ impl CleanupPanel {
                         panel.completed.clear();
                         panel.enter = 0.92;
                         let current = panel.current.clone();
-                        if let Some(s) = atlas_core::cleanup::cached_snapshot(&current, panel.generation) {
+                        if let Some(s) =
+                            atlas_core::cleanup::cached_snapshot(&current, panel.generation)
+                        {
                             panel.snapshot = Arc::new(s);
                         }
                         panel.rebuild();
@@ -552,7 +569,11 @@ impl CleanupPanel {
     }
     fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if path.starts_with(&self.volume) && self.execution.is_none() {
-            self.enter = if self.current.starts_with(&path) { 1.25 } else { 0.6 };
+            self.enter = if self.current.starts_with(&path) {
+                1.25
+            } else {
+                0.6
+            };
             if path != self.current {
                 self.back.push(std::mem::replace(&mut self.current, path));
                 self.forward.clear();
@@ -568,7 +589,11 @@ impl CleanupPanel {
         let current = self
             .selected
             .as_ref()
-            .and_then(|s| self.map_nodes.iter().position(|n| n.path.as_ref() == Some(s)))
+            .and_then(|s| {
+                self.map_nodes
+                    .iter()
+                    .position(|n| n.path.as_ref() == Some(s))
+            })
             .and_then(|i| cache.circles.iter().find(|c| c.index == i))
             .copied();
         let target = match current {
@@ -738,13 +763,25 @@ impl CleanupPanel {
             let mut merged: Option<CleanupReport> = None;
             let mut base = 0usize;
             for plan in &plans {
-                if merged.is_some() && cancel.load(Ordering::Acquire) {
+                if let Some(all) = merged.as_mut().filter(|_| cancel.load(Ordering::Acquire)) {
+                    // Plans that never ran count as cancelled, not as a complete cleanup.
+                    all.cancelled = true;
                     break;
                 }
                 let sender = sender.clone();
-                let report = atlas_core::cleanup::execute(plan, &cancel, |done, _| {
+                let report = match atlas_core::cleanup::execute(plan, &cancel, |done, _| {
                     let _ = sender.try_send((base + done, total));
-                })?;
+                }) {
+                    Ok(report) => report,
+                    // A later plan that cannot start keeps the results of the earlier ones.
+                    Err(e) => match merged.as_mut() {
+                        Some(all) => {
+                            all.error = all.error.take().or_else(|| Some(e.to_string()));
+                            break;
+                        }
+                        None => return Err(e),
+                    },
+                };
                 base += plan.candidates.len();
                 merged = Some(match merged {
                     None => report,

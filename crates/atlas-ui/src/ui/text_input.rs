@@ -30,6 +30,27 @@ pub fn single_line(
     })
 }
 
+/// Create a fresh single-line input whose pre-filled text starts fully selected
+/// (for address-bar / Ctrl+L flows where the user may copy or overwrite immediately).
+pub fn single_line_selected(
+    window: &mut Window,
+    cx: &mut Context<App>,
+    placeholder: impl Into<String>,
+    initial: impl Into<String>,
+) -> Entity<InputState> {
+    let placeholder = placeholder.into();
+    let initial = initial.into();
+    cx.new(|cx| {
+        let mut state = InputState::new(window, cx).placeholder(placeholder);
+        if !initial.is_empty() {
+            let chars = initial.chars().count() as u32;
+            state.set_value(initial, window, cx);
+            state.select_leading(chars, cx);
+        }
+        state
+    })
+}
+
 /// Render a borderless input that blends into a surrounding row (the fuzzy search row
 /// already draws its own border/background).
 pub fn flat(state: &Entity<InputState>) -> Input {

@@ -93,7 +93,7 @@ pub struct WindowsWindowState {
 
 pub(crate) struct WindowsWindowInner {
     pub(crate) hwnd: HWND,
-    drop_target_helper: IDropTargetHelper,
+    drop_target_helper: LazyDropTargetHelper,
     pub(crate) state: WindowsWindowState,
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
@@ -404,7 +404,7 @@ struct WindowCreateContext {
     executor: ForegroundExecutor,
     current_cursor: Option<HCURSOR>,
     cursor_visible: Arc<AtomicBool>,
-    drop_target_helper: IDropTargetHelper,
+    drop_target_helper: LazyDropTargetHelper,
     validation_number: usize,
     main_receiver: PriorityQueueReceiver<RunnableVariant>,
     platform_window_handle: HWND,
@@ -566,6 +566,9 @@ impl WindowsWindow {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
             }
             unsafe { SetWindowPlacement(hwnd, &placement)? };
+            if params.focus {
+                force_foreground_window(hwnd);
+            }
         } else {
             this.state.initial_placement.set(Some(WindowOpenStatus {
                 placement,
@@ -791,22 +794,14 @@ impl PlatformWindow for WindowsWindow {
             .executor
             .spawn(async move {
                 this.set_window_placement().log_err();
-
-                unsafe {
-                    // If the window is minimized, restore it.
-                    if IsIconic(hwnd).as_bool() {
-                        ShowWindowAsync(hwnd, SW_RESTORE).ok().log_err();
-                    }
-
-                    SetActiveWindow(hwnd).ok();
-                    SetFocus(Some(hwnd)).ok();
+                force_foreground_window(hwnd);
+                if unsafe { GetForegroundWindow() } == hwnd {
+                    return;
                 }
 
-                // premium ragebait by windows, this is needed because the window
-                // must have received an input event to be able to set itself to foreground
-                // so let's just simulate user input as that seems to be the most reliable way
-                // some more info: https://gist.github.com/Aetopia/1581b40f00cc0cadc93a0e8ccb65dc8c
-                // bonus: this bug also doesn't manifest if you have vs attached to the process
+                // Fallback when UIPI / foreground lock rejected both plain
+                // SetForegroundWindow and AttachThreadInput: tap Alt so Windows
+                // unlocks foreground transfer for this live message loop.
                 let inputs = [
                     INPUT {
                         r#type: INPUT_KEYBOARD,
@@ -829,11 +824,12 @@ impl PlatformWindow for WindowsWindow {
                         },
                     },
                 ];
-                unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-
-                // todo(windows)
-                // crate `windows 0.56` reports true as Err
-                unsafe { SetForegroundWindow(hwnd).as_bool() };
+                unsafe {
+                    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetActiveWindow(hwnd);
+                    let _ = SetFocus(Some(hwnd));
+                }
             })
             .detach();
         true
@@ -883,6 +879,9 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+        if self.state.background_appearance.get() == background_appearance {
+            return;
+        }
         self.state.background_appearance.set(background_appearance);
         let hwnd = self.0.hwnd;
 
@@ -1239,10 +1238,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             } else {
                 *pdweffect = DROPEFFECT_NONE;
             }
-            self.0
-                .drop_target_helper
-                .DragEnter(self.0.hwnd, idata_obj, &cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.drop_target_helper.get() {
+                helper
+                    .DragEnter(self.0.hwnd, idata_obj, &cursor_position, *pdweffect)
+                    .log_err();
+            }
         }
         Ok(())
     }
@@ -1256,10 +1256,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
-            self.0
-                .drop_target_helper
-                .DragOver(&cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.drop_target_helper.get() {
+                helper.DragOver(&cursor_position, *pdweffect).log_err();
+            }
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();
@@ -1279,7 +1278,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
 
     fn DragLeave(&self) -> windows::core::Result<()> {
         unsafe {
-            self.0.drop_target_helper.DragLeave().log_err();
+            if let Some(helper) = self.0.drop_target_helper.get() {
+                helper.DragLeave().log_err();
+            }
         }
         let input = PlatformInput::FileDrop(FileDropEvent::Exited);
         self.handle_drag_drop(input);
@@ -1298,10 +1299,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
-            self.0
-                .drop_target_helper
-                .Drop(idata_obj, &cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.drop_target_helper.get() {
+                helper
+                    .Drop(idata_obj, &cursor_position, *pdweffect)
+                    .log_err();
+            }
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();
@@ -1463,6 +1465,7 @@ fn register_window_class(icon_handle: HICON) {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(window_procedure),
             hIcon: icon_handle,
+            hCursor: load_cursor(CursorStyle::Arrow).unwrap_or_default(),
             lpszClassName: PCWSTR(WINDOW_CLASS_NAME.as_ptr()),
             style: CS_HREDRAW | CS_VREDRAW,
             hInstance: get_module_handle().into(),
@@ -1633,7 +1636,8 @@ fn retrieve_window_placement(
 }
 
 fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
-    let mut version = unsafe { std::mem::zeroed() };
+    let mut version = windows::Win32::System::SystemInformation::OSVERSIONINFOW::default();
+    version.dwOSVersionInfoSize = std::mem::size_of_val(&version) as u32;
     let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
 
     // DWMWA_SYSTEMBACKDROP_TYPE is available only on version 22621 or later
@@ -1656,13 +1660,16 @@ fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
     }
 }
 
-fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32) {
-    let mut version = unsafe { std::mem::zeroed() };
+pub(crate) fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32) {
+    let mut version = windows::Win32::System::SystemInformation::OSVERSIONINFOW::default();
+    version.dwOSVersionInfoSize = std::mem::size_of_val(&version) as u32;
     let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
 
     if !status.is_ok() || version.dwBuildNumber < 17763 {
         return;
     }
+
+    let state = compatible_accent_state(version.dwBuildNumber, state);
 
     unsafe {
         type SetWindowCompositionAttributeType =
@@ -1703,6 +1710,35 @@ fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32
     }
 }
 
+/// Windows 11 acrylic makes the native move loop crawl (seconds of input lag),
+/// so a blurred window drops its backdrop while it is being dragged or resized.
+pub(crate) fn set_blur_during_size_move(hwnd: HWND, appearance: WindowBackgroundAppearance, moving: bool) {
+    if !matches!(appearance, WindowBackgroundAppearance::Blurred) {
+        return;
+    }
+    let mut version = windows::Win32::System::SystemInformation::OSVERSIONINFOW::default();
+    version.dwOSVersionInfoSize = std::mem::size_of_val(&version) as u32;
+    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+    if !status.is_ok() || version.dwBuildNumber < 22000 {
+        return;
+    }
+    if moving {
+        set_window_composition_attribute(hwnd, None, 2);
+    } else {
+        set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
+    }
+}
+
+fn compatible_accent_state(build: u32, requested: u32) -> u32 {
+    // Legacy Windows 10 acrylic stalls the native move/resize loop. Its blur
+    // material keeps the glass appearance without the acrylic drag penalty.
+    if build < 22000 && requested == 4 {
+        3
+    } else {
+        requested
+    }
+}
+
 // When the platform title bar is hidden, Windows may think that our application is meant to appear 'fullscreen'
 // and will stop the taskbar from appearing on top of our window. Prevent this.
 // https://devblogs.microsoft.com/oldnewthing/20250522-00/?p=111211
@@ -1714,8 +1750,82 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
     }
 }
 
+/// Bring a newly shown/activated window to the front and grant it real Win32
+/// foreground focus, defeating Windows' foreground lock when launched from
+/// another app or from a warm-resident host.
+pub(crate) fn force_foreground_window(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+
+        // Another thread holds the foreground lock — temporarily attach input
+        // queues and pulse z-order so the window does not open behind others.
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_windows_uses_blur_without_acrylic_drag_stalls() {
+        assert_eq!(super::compatible_accent_state(19045, 4), 3);
+        assert_eq!(super::compatible_accent_state(21999, 4), 3);
+        assert_eq!(super::compatible_accent_state(22000, 4), 4);
+        assert_eq!(super::compatible_accent_state(26100, 4), 4);
+        for state in [0, 2, 3] {
+            assert_eq!(super::compatible_accent_state(19045, state), state);
+        }
+    }
+
     use super::ClickState;
     use gpui::{DevicePixels, MouseButton, point};
     use std::time::Duration;

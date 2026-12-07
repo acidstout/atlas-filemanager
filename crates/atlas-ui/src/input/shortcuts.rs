@@ -16,7 +16,12 @@ pub(crate) struct CommandShortcutPrefs {
 }
 
 impl CommandShortcutPrefs {
-    fn shortcut_string(&self, command_id: &str) -> Option<String> {
+    /// Whether the user overrode (or removed) this command's shortcut.
+    pub(crate) fn customized(&self, command_id: &str) -> bool {
+        self.bindings.contains_key(command_id)
+    }
+
+    pub(crate) fn shortcut_string(&self, command_id: &str) -> Option<String> {
         match self.bindings.get(command_id) {
             Some(Some(keys)) if Keystroke::parse(keys).is_ok() => Some(keys.clone()),
             Some(Some(_)) | Some(None) => None,
@@ -49,7 +54,6 @@ const RESERVED_STATIC_SHORTCUTS: &[&str] = &[
     "ctrl-tab",
     "ctrl-shift-tab",
     "ctrl-f",
-    "space",
     "escape",
     "alt-tab",
     "ctrl-r",
@@ -58,7 +62,7 @@ const RESERVED_STATIC_SHORTCUTS: &[&str] = &[
 ];
 
 /// A focused search input resolves these keys into actions before key listeners.
-/// The palette installs this adapter; IMM forwards raw keys to the same capture state.
+/// The palette installs this adapter; DG forwards raw keys to the same capture state.
 pub(crate) fn capture_shortcut_input_actions<E: InteractiveElement>(
     element: E,
     cx: &mut Context<App>,
@@ -167,8 +171,10 @@ impl App {
             return true;
         }
 
-        if self.state.settings.character_key_action != atlas_model::settings::CharacterKeyAction::TriggerHotkey
-            && crate::ui::interactions::search_seed_from_key(ev).is_some() {
+        if self.state.settings.character_key_action
+            != atlas_model::settings::CharacterKeyAction::TriggerHotkey
+            && crate::ui::interactions::search_seed_from_key(ev).is_some()
+        {
             return false;
         }
 
@@ -320,11 +326,15 @@ impl App {
             return;
         }
 
-        let Ok(proposed) = Keystroke::parse(&keystroke) else { return; };
+        let Ok(proposed) = Keystroke::parse(&keystroke) else {
+            return;
+        };
         let proposed = KeybindingKeystroke::from_keystroke(proposed);
         for other in COMMANDS.iter().filter(|command| command.remappable) {
             if other.id != command_id
-                && self.command_shortcut_keystroke(other.id).is_some_and(|keys| keys.should_match(&proposed))
+                && self
+                    .command_shortcut_keystroke(other.id)
+                    .is_some_and(|keys| keys.should_match(&proposed))
             {
                 self.command_shortcut_conflict = Some(other.id.to_string());
                 return;
@@ -354,6 +364,25 @@ impl App {
             .set_scoped::<CommandShortcuts>(&prefs);
         atlas_core::util::config::save_profiles(&self.state.profiles);
         self.command_shortcut_capture = None;
+    }
+
+    /// Drop the user's override so the command uses its built-in shortcut.
+    pub(crate) fn reset_command_shortcut(&mut self, command_id: &str) {
+        self.command_shortcut_conflict = None;
+        let mut prefs = self.state.profiles.active().scoped::<CommandShortcuts>();
+        if prefs.bindings.remove(command_id).is_none() {
+            return;
+        }
+        self.state
+            .profiles
+            .active_mut()
+            .set_scoped::<CommandShortcuts>(&prefs);
+        atlas_core::util::config::save_profiles(&self.state.profiles);
+    }
+
+    /// The active profile's shortcut overrides (read once per frame by lists).
+    pub(crate) fn command_shortcut_prefs(&self) -> CommandShortcutPrefs {
+        self.state.profiles.active().scoped::<CommandShortcuts>()
     }
 
     /// Shared by palette/menu key listeners and input actions (which GPUI
@@ -464,20 +493,32 @@ impl App {
             "pane.focus-below" => Some(Action::SelectPanelBelow),
             "pane.even-siblings" => Some(Action::EvenPanelSiblings),
             "pane.even-all" => Some(Action::EvenAllPanes),
+            "pane.move-left" => Some(Action::MoveTabToPanel(
+                crate::ui::tab_reorder::PanelDirection::Left,
+            )),
+            "pane.move-right" => Some(Action::MoveTabToPanel(
+                crate::ui::tab_reorder::PanelDirection::Right,
+            )),
+            "pane.move-above" => Some(Action::MoveTabToPanel(
+                crate::ui::tab_reorder::PanelDirection::Above,
+            )),
+            "pane.move-below" => Some(Action::MoveTabToPanel(
+                crate::ui::tab_reorder::PanelDirection::Below,
+            )),
             "folder.inherit-view" => Some(Action::ToggleFolderViewRecursive),
             "nav.back" => Some(Action::NavigateBack(focused)),
             "nav.forward" => Some(Action::NavigateForward(focused)),
             "nav.parent" => Some(Action::NavigateUp(focused)),
             "nav.goto" => Some(Action::OpenGotoBar),
             "nav.refresh" => Some(Action::Refresh(focused)),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             "nav.recycle-bin" => Some(Action::NavigateLocation {
                 tab: focused,
                 location: atlas_model::location::Location::RecycleBin,
             }),
             "view.hidden" => Some(Action::ToggleHidden),
             "view.vim-mode" => Some(Action::ToggleVimMode),
-            "view.inspector" => Some(Action::ToggleInspector),
+            "view.inspector" | "view.quick-look" => Some(Action::ToggleInspector),
             "view.branch-view" => Some(Action::ToggleBranchViewFocused),
             "view.sidebar" => Some(Action::ToggleSidebar),
             "view.sidebar-collapse" => Some(Action::ToggleSidebarCollapsed),
@@ -486,6 +527,13 @@ impl App {
             "view.list" => Some(Action::SetViewMode(ViewMode::List)),
             "view.miller" => Some(Action::SetViewMode(ViewMode::Miller)),
             "view.tree" => Some(Action::SetViewMode(ViewMode::Tree)),
+            "view.sort-name" => Some(Action::SortBy(atlas_model::file_entry::SortColumn::Name)),
+            "view.sort-modified" => Some(Action::SortBy(
+                atlas_model::file_entry::SortColumn::Modified,
+            )),
+            "view.sort-size" => Some(Action::SortBy(atlas_model::file_entry::SortColumn::Size)),
+            "view.sort-type" => Some(Action::SortBy(atlas_model::file_entry::SortColumn::Kind)),
+            "view.sort-reverse" => Some(Action::ReverseSort),
             "view.group-none" => Some(Action::SetGroupBy(atlas_model::tab::GroupBy::None)),
             "view.group-date" => Some(Action::SetGroupBy(atlas_model::tab::GroupBy::Date)),
             "view.group-size" => Some(Action::SetGroupBy(atlas_model::tab::GroupBy::Size)),
@@ -619,7 +667,11 @@ impl App {
                 (!paths.is_empty()).then_some(Action::CopyPathsToClipboard(paths))
             }
             #[cfg(windows)]
-            "files.paste-shortcut" if active_location.is_some_and(|location| location.fs_dir().is_some()) => Some(Action::PasteShortcutFocused),
+            "files.paste-shortcut"
+                if active_location.is_some_and(|location| location.fs_dir().is_some()) =>
+            {
+                Some(Action::PasteShortcutFocused)
+            }
             "files.properties" if !archive_focused => Some(Action::OpenPropertiesFocused),
             "files.trash" if !archive_focused => {
                 let paths = self.selected_paths();
@@ -755,6 +807,30 @@ mod tests {
     #[test]
     fn non_reserved_shortcuts_are_allowed() {
         assert!(!reserved_static_shortcut("ctrl-alt-1"));
+        assert!(!reserved_static_shortcut("space"));
+    }
+
+    #[test]
+    fn quick_look_shortcut_can_be_changed_removed_and_restored() {
+        let mut prefs = CommandShortcutPrefs::default();
+        assert_eq!(
+            prefs.shortcut_string("view.quick-look").as_deref(),
+            Some("space")
+        );
+        prefs
+            .bindings
+            .insert("view.quick-look".into(), Some("ctrl-alt-p".into()));
+        assert_eq!(
+            prefs.shortcut_string("view.quick-look").as_deref(),
+            Some("ctrl-alt-p")
+        );
+        prefs.bindings.insert("view.quick-look".into(), None);
+        assert_eq!(prefs.shortcut_string("view.quick-look"), None);
+        prefs.bindings.remove("view.quick-look");
+        assert_eq!(
+            prefs.shortcut_string("view.quick-look").as_deref(),
+            Some("space")
+        );
     }
 
     #[test]

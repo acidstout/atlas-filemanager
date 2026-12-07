@@ -1,14 +1,16 @@
-#![windows_subsystem = "windows"]
+// Console subsystem on purpose: Atlas spawns this sidecar with CREATE_NO_WINDOW,
+// and a windowless GUI-subsystem child keeps Windows' app-starting cursor
+// spinning for ~5 s after every launch.
 
 use anyhow::{Context as _, Result};
+use atlas_core::cloud::control::{OutcomeUnknown, TransferCancelled, TransferControl};
 use atlas_core::cloud::provider::{CloudProvider, ProgressSink};
-use atlas_core::cloud::control::{TransferControl, TransferCancelled, OutcomeUnknown};
-use std::collections::HashMap;
 use atlas_core::cloud::rclone::{rc_api::RcClient, sidecar, RcloneProvider};
 use atlas_model::provider_protocol::{
     Event, EventPayload, Operation, ProviderEntry, Request, Response, ResultPayload, VERSION,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -57,7 +59,11 @@ async fn main() -> Result<()> {
         let output = output.clone();
         if let Operation::CancelRequest { request_id } = request.operation {
             tokio::spawn(async move {
-                let active = runtime.active.lock().ok().and_then(|active| active.get(&request_id).cloned());
+                let active = runtime
+                    .active
+                    .lock()
+                    .ok()
+                    .and_then(|active| active.get(&request_id).cloned());
                 if let Some(mut active) = active {
                     active.control.cancel();
                     let _ = active.done.wait_for(|done| *done).await;
@@ -68,24 +74,55 @@ async fn main() -> Result<()> {
         }
         let control = TransferControl::default();
         let (done_tx, done) = tokio::sync::watch::channel(false);
-        runtime.active.lock().map_err(|_| anyhow::anyhow!("request registry poisoned"))?
-            .insert(id, ActiveRequest { control: control.clone(), done });
+        runtime
+            .active
+            .lock()
+            .map_err(|_| anyhow::anyhow!("request registry poisoned"))?
+            .insert(
+                id,
+                ActiveRequest {
+                    control: control.clone(),
+                    done,
+                },
+            );
         tokio::spawn(async move {
             let execution_runtime = runtime.clone();
-            let joined = tokio::spawn(async move { execute(&execution_runtime, request.operation, control).await }).await;
+            let joined = tokio::spawn(async move {
+                execute(&execution_runtime, request.operation, control).await
+            })
+            .await;
             let response = match joined {
                 Ok(Ok(value)) => response_ok(id, value),
-                Ok(Err(error)) => Response { version: VERSION, id, result: ResultPayload::Error {
-                    message: format!("{error:#}"), code: if error.is::<TransferCancelled>() { Some("cancelled".into()) }
-                        else if error.is::<OutcomeUnknown>() { Some("outcome_unknown".into()) } else { None },
-                } },
-                Err(error) => Response { version: VERSION, id, result: ResultPayload::Error {
-                    message: format!("Provider task terminated before confirming its outcome: {error}"), code: Some("outcome_unknown".into()),
-                } },
+                Ok(Err(error)) => Response {
+                    version: VERSION,
+                    id,
+                    result: ResultPayload::Error {
+                        message: format!("{error:#}"),
+                        code: if error.is::<TransferCancelled>() {
+                            Some("cancelled".into())
+                        } else if error.is::<OutcomeUnknown>() {
+                            Some("outcome_unknown".into())
+                        } else {
+                            None
+                        },
+                    },
+                },
+                Err(error) => Response {
+                    version: VERSION,
+                    id,
+                    result: ResultPayload::Error {
+                        message: format!(
+                            "Provider task terminated before confirming its outcome: {error}"
+                        ),
+                        code: Some("outcome_unknown".into()),
+                    },
+                },
             };
             let _ = write_response(&output, response);
             done_tx.send_replace(true);
-            if let Ok(mut active) = runtime.active.lock() { active.remove(&id); }
+            if let Ok(mut active) = runtime.active.lock() {
+                active.remove(&id);
+            }
         });
     }
     Ok(())
@@ -108,7 +145,9 @@ async fn start_provider(output: Arc<Mutex<std::io::Stdout>>) -> Result<(Runtime,
     let rc = RcClient::new(&daemon.addr, &daemon.user, &daemon.pass);
     for _ in 0..40 {
         if rc.version().await.is_ok() {
-            rc.list_remotes().await.context("load provider configuration before concurrent requests")?;
+            rc.list_remotes()
+                .await
+                .context("load provider configuration before concurrent requests")?;
             let cache = std::env::current_dir()?.join("cache");
             return Ok((
                 Runtime {
@@ -125,10 +164,17 @@ async fn start_provider(output: Arc<Mutex<std::io::Stdout>>) -> Result<(Runtime,
     anyhow::bail!("rclone daemon did not become ready")
 }
 
-async fn execute(runtime: &Runtime, operation: Operation, control: TransferControl) -> Result<Value> {
+async fn execute(
+    runtime: &Runtime,
+    operation: Operation,
+    control: TransferControl,
+) -> Result<Value> {
     let provider = &runtime.provider;
     match operation {
-        Operation::PrepareShutdown => { provider.prepare_shutdown().await?; Ok(Value::Null) }
+        Operation::PrepareShutdown => {
+            provider.prepare_shutdown().await?;
+            Ok(Value::Null)
+        }
         Operation::Initialize { data_dir } => {
             std::fs::create_dir_all(data_dir)?;
             Ok(Value::Null)
@@ -181,7 +227,13 @@ async fn execute(runtime: &Runtime, operation: Operation, control: TransferContr
             };
             let entry = entries
                 .into_iter()
-                .find(|entry| if atlas_model::remote_path::last(&path).is_some() { entry.path == path } else { entry.name == name })
+                .find(|entry| {
+                    if atlas_model::remote_path::last(&path).is_some() {
+                        entry.path == path
+                    } else {
+                        entry.name == name
+                    }
+                })
                 .context("remote entry not found")?;
             Ok(json!(ProviderEntry {
                 name: entry.name,
@@ -229,17 +281,40 @@ async fn execute(runtime: &Runtime, operation: Operation, control: TransferContr
         } => {
             for entry in entries {
                 let name = atlas_model::remote_path::file_name(&entry.path);
-                let target = if destination.is_empty() { name } else { format!("{}/{name}", destination.trim_end_matches('/')) };
+                let target = if destination.is_empty() {
+                    name
+                } else {
+                    format!("{}/{name}", destination.trim_end_matches('/'))
+                };
                 provider.copy(&remote_id, &entry.path, &target).await?;
             }
             Ok(Value::Null)
         }
-        Operation::CopyObject { remote_id, from, to } => {
+        Operation::CopyObject {
+            remote_id,
+            from,
+            to,
+        } => {
             provider.copy(&remote_id, &from, &to).await?;
             Ok(Value::Null)
         }
-        Operation::CopyBetween { transfer_id, source_id, source, destination_id, destination } => {
-            provider.copy_between(&source_id, &source, &destination_id, &destination, progress(runtime, &transfer_id), control).await?;
+        Operation::CopyBetween {
+            transfer_id,
+            source_id,
+            source,
+            destination_id,
+            destination,
+        } => {
+            provider
+                .copy_between(
+                    &source_id,
+                    &source,
+                    &destination_id,
+                    &destination,
+                    progress(runtime, &transfer_id),
+                    control,
+                )
+                .await?;
             Ok(Value::Null)
         }
         Operation::Download {

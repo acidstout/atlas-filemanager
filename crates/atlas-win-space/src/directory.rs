@@ -5,7 +5,9 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::*;
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -27,16 +29,34 @@ pub fn is_cloud_placeholder(path: &Path) -> bool {
     if attributes == INVALID_FILE_ATTRIBUTES || attributes_require_hydration(attributes) {
         return true;
     }
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 { return false; }
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return false;
+    }
     // Inspect the reparse point itself. Never follow it or open a data stream.
-    let handle = unsafe { CreateFileW(wide(path).as_ptr(), FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null(), OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, 0) };
-    if handle == INVALID_HANDLE_VALUE { return true; }
+    let handle = unsafe {
+        CreateFileW(
+            wide(path).as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return true;
+    }
     let handle = OwnedHandle(handle);
     let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandleEx(handle.0, FileAttributeTagInfo,
-        (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), std::mem::size_of_val(&info) as u32) };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
     ok == 0 || is_cloud_reparse_tag(info.ReparseTag)
 }
 
@@ -88,12 +108,18 @@ impl Drop for OwnedHandle {
 /// 64 KiB, FileIdExtdDirectoryInformation (128-bit ID, reparse tag and cached
 /// timestamps). No per-entry stat calls and no data-stream handles are opened.
 pub fn enumerate(path: &Path, mut emit: impl FnMut(DirectoryEntry)) -> io::Result<()> {
-    enumerate_while(path, |entry| { emit(entry); true })
+    enumerate_while(path, |entry| {
+        emit(entry);
+        true
+    })
 }
 
 /// Cancellation is checked between native batches (at most 64 KiB), without
 /// issuing a separate metadata query for every file.
-pub fn enumerate_while(path: &Path, mut emit: impl FnMut(DirectoryEntry) -> bool) -> io::Result<()> {
+pub fn enumerate_while(
+    path: &Path,
+    mut emit: impl FnMut(DirectoryEntry) -> bool,
+) -> io::Result<()> {
     let handle = unsafe {
         CreateFileW(
             wide(path).as_ptr(),
@@ -111,6 +137,7 @@ pub fn enumerate_while(path: &Path, mut emit: impl FnMut(DirectoryEntry) -> bool
     let handle = OwnedHandle(handle);
     // u64 alignment is required for the native directory record headers.
     let mut buffer = vec![0u64; 64 * 1024 / 8];
+    let mut utf16_scratch: Vec<u16> = Vec::with_capacity(260);
     let mut first = true;
     loop {
         let mut status = IoStatus {
@@ -151,14 +178,22 @@ pub fn enumerate_while(path: &Path, mut emit: impl FnMut(DirectoryEntry) -> bool
             )
         };
         let mut keep_going = true;
-        parse_directory_records(bytes, &mut |entry| {
-            if keep_going { keep_going = emit(entry); }
+        parse_directory_records(bytes, &mut utf16_scratch, &mut |entry| {
+            if keep_going {
+                keep_going = emit(entry);
+            }
         })?;
-        if !keep_going { return Ok(()); }
+        if !keep_going {
+            return Ok(());
+        }
     }
 }
 
-fn parse_directory_records(bytes: &[u8], emit: &mut impl FnMut(DirectoryEntry)) -> io::Result<()> {
+fn parse_directory_records(
+    bytes: &[u8],
+    utf16: &mut Vec<u16>,
+    emit: &mut impl FnMut(DirectoryEntry),
+) -> io::Result<()> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -181,16 +216,18 @@ fn parse_directory_records(bytes: &[u8], emit: &mut impl FnMut(DirectoryEntry)) 
         {
             return Err(invalid());
         }
-        let utf16: Vec<u16> = data[88..end]
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect();
-        if utf16 != [46] && utf16 != [46, 46] {
+        utf16.clear();
+        utf16.extend(
+            data[88..end]
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]])),
+        );
+        if utf16.as_slice() != [46] && utf16.as_slice() != [46, 46] {
             if utf16.iter().any(|unit| matches!(*unit, 0 | 47 | 58 | 92)) {
                 return Err(invalid());
             }
             emit(DirectoryEntry {
-                name: std::ffi::OsString::from_wide(&utf16),
+                name: std::ffi::OsString::from_wide(utf16),
                 attributes: u32_at(56),
                 size: i64::from_le_bytes(data[40..48].try_into().unwrap()).max(0) as u64,
                 modified: i64::from_le_bytes(data[24..32].try_into().unwrap()),
@@ -251,8 +288,9 @@ fn parse_notifications(
             .collect();
         if name.is_empty()
             || name.iter().any(|unit| matches!(*unit, 0 | 47 | 58))
-            || name.split(|unit| *unit == 92).any(|component|
-                component.is_empty() || component == [46] || component == [46, 46])
+            || name
+                .split(|unit| *unit == 92)
+                .any(|component| component.is_empty() || component == [46] || component == [46, 46])
         {
             return Err(invalid());
         }
@@ -284,23 +322,30 @@ fn parse_notifications(
     }
     // Preserve moves across the boundary as a removal or insertion. Suppress
     // internal recycle traffic before it reaches the metadata worker.
-    Ok(out.into_iter().filter_map(|event| match event {
-        Change::Upsert(path) if is_recycle_path(&path) => None,
-        Change::Remove(path) if is_recycle_path(&path) => None,
-        Change::Rename { from, to } => match (is_recycle_path(&from), is_recycle_path(&to)) {
-            (true, true) => None,
-            (false, true) => Some(Change::Remove(from)),
-            (true, false) => Some(Change::Upsert(to)),
-            (false, false) => Some(Change::Rename { from, to }),
-        },
-        event => Some(event),
-    }).collect())
+    Ok(out
+        .into_iter()
+        .filter_map(|event| match event {
+            Change::Upsert(path) if is_recycle_path(&path) => None,
+            Change::Remove(path) if is_recycle_path(&path) => None,
+            Change::Rename { from, to } => match (is_recycle_path(&from), is_recycle_path(&to)) {
+                (true, true) => None,
+                (false, true) => Some(Change::Remove(from)),
+                (true, false) => Some(Change::Upsert(to)),
+                (false, false) => Some(Change::Rename { from, to }),
+            },
+            event => Some(event),
+        })
+        .collect())
 }
 
 /// A lost notification buffer invalidates rename pairing, but the directory
 /// handle remains usable. Unsupported/closed handles are a terminal failure.
-fn notifications_after_read(bytes: &[u8], error: Option<u32>, root: &Path,
-    old: &mut Option<PathBuf>) -> io::Result<Vec<Change>> {
+fn notifications_after_read(
+    bytes: &[u8],
+    error: Option<u32>,
+    root: &Path,
+    old: &mut Option<PathBuf>,
+) -> io::Result<Vec<Change>> {
     if let Some(error) = error {
         *old = None;
         if error != ERROR_NOTIFY_ENUM_DIR {
@@ -314,25 +359,78 @@ fn notifications_after_read(bytes: &[u8], error: Option<u32>, root: &Path,
     }
     match parse_notifications(bytes, root, old) {
         Ok(changes) => Ok(changes),
-        Err(_) => { *old = None; Ok(vec![Change::Rescan]) },
+        Err(_) => {
+            *old = None;
+            Ok(vec![Change::Rescan])
+        }
     }
 }
 
 pub struct DirectoryWatcher {
-    stop: HANDLE,
+    stop: std::sync::Arc<StopEvent>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Network watchers never join: their thread may still be waiting on a
+    /// server, and the UI thread drops watchers whenever a pane navigates.
+    detached: bool,
 }
 impl Drop for DirectoryWatcher {
     fn drop(&mut self) {
         unsafe {
-            windows_sys::Win32::System::Threading::SetEvent(self.stop);
+            windows_sys::Win32::System::Threading::SetEvent(self.stop.0);
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if !self.detached {
+                let _ = thread.join();
+            }
         }
+    }
+}
+
+/// Shared with the watch thread so a detached thread never waits on a closed handle.
+struct StopEvent(HANDLE);
+impl Drop for StopEvent {
+    fn drop(&mut self) {
         unsafe {
-            CloseHandle(self.stop);
+            CloseHandle(self.0);
         }
+    }
+}
+
+/// UNC paths and mapped network drives. Opening them waits on the server,
+/// which takes tens of seconds when a NAS is asleep, off or unresponsive.
+fn is_network_path(path: &Path) -> bool {
+    let text = path.as_os_str().to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"));
+    }
+    const DRIVE_REMOTE: u32 = 4;
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let root: Vec<u16> = format!("{}:\\", bytes[0] as char)
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        return unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_REMOTE;
+    }
+    false
+}
+
+fn open_watch_handle(path: &Path) -> HANDLE {
+    unsafe {
+        CreateFileW(
+            wide(path).as_ptr(),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+            0,
+        )
     }
 }
 
@@ -405,10 +503,7 @@ unsafe extern "system" fn device_window(window: isize, msg: u32, wp: usize, lp: 
 }
 
 impl DirectoryWatcher {
-    pub fn watch(
-        path: &Path,
-        emit: impl FnMut(Vec<Change>) + Send + 'static,
-    ) -> io::Result<Self> {
+    pub fn watch(path: &Path, emit: impl FnMut(Vec<Change>) + Send + 'static) -> io::Result<Self> {
         Self::watch_with_subtree(path, false, emit)
     }
 
@@ -418,27 +513,30 @@ impl DirectoryWatcher {
         mut emit: impl FnMut(Vec<Change>) + Send + 'static,
     ) -> io::Result<Self> {
         use windows_sys::Win32::System::Threading::*;
-        let directory = unsafe {
-            CreateFileW(
-                wide(path).as_ptr(),
-                FILE_LIST_DIRECTORY,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-                0,
-            )
+        // Network directories are opened and armed on the watch thread; a
+        // failure arrives later as `Change::Disabled` instead of an `Err`.
+        let detached = is_network_path(path);
+        let directory = if detached {
+            INVALID_HANDLE_VALUE
+        } else {
+            let directory = open_watch_handle(path);
+            if directory == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            directory
         };
-        if directory == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
         let stop = unsafe { CreateEventW(null(), 1, 0, null()) };
         if stop == 0 {
-            unsafe {
-                CloseHandle(directory);
+            let error = io::Error::last_os_error();
+            if !detached {
+                unsafe {
+                    CloseHandle(directory);
+                }
             }
-            return Err(io::Error::last_os_error());
+            return Err(error);
         }
+        let stop = std::sync::Arc::new(StopEvent(stop));
+        let thread_stop = stop.clone();
         let path = path.to_path_buf();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
@@ -446,6 +544,26 @@ impl DirectoryWatcher {
             .spawn(move || {
                 use windows_sys::Win32::System::IO::*;
                 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+                let stop = thread_stop.0;
+                let directory = if detached {
+                    let directory = open_watch_handle(&path);
+                    // The pane left the directory while the server was answering.
+                    if unsafe { WaitForSingleObject(stop, 0) } == 0 {
+                        if directory != INVALID_HANDLE_VALUE {
+                            unsafe {
+                                CloseHandle(directory);
+                            }
+                        }
+                        return;
+                    }
+                    if directory == INVALID_HANDLE_VALUE {
+                        emit(vec![Change::Disabled]);
+                        return;
+                    }
+                    directory
+                } else {
+                    directory
+                };
                 let mut directory = OwnedHandle(directory);
                 let event = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
                 if event.0 == 0 {
@@ -627,7 +745,9 @@ impl DirectoryWatcher {
                         if result == 258 {
                             // WAIT_TIMEOUT: moved outside the watched directory.
                             if let Some(from) = old.take() {
-                                if !is_recycle_path(&from) { emit(vec![Change::Remove(from)]); }
+                                if !is_recycle_path(&from) {
+                                    emit(vec![Change::Remove(from)]);
+                                }
                             }
                             continue;
                         }
@@ -656,15 +776,27 @@ impl DirectoryWatcher {
                         }
                     }
                     let mut count = 0;
-                    let error = if unsafe { GetOverlappedResult(directory.0, &overlapped, &mut count, 0) } == 0 {
-                        Some(unsafe { GetLastError() })
-                    } else { None };
-                    let bytes = if error.is_some() { &[][..] } else { unsafe {
-                        std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), (count as usize).min(buffer.len() * 4))
-                    }};
+                    let error =
+                        if unsafe { GetOverlappedResult(directory.0, &overlapped, &mut count, 0) }
+                            == 0
+                        {
+                            Some(unsafe { GetLastError() })
+                        } else {
+                            None
+                        };
+                    let bytes = if error.is_some() {
+                        &[][..]
+                    } else {
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                buffer.as_ptr().cast::<u8>(),
+                                (count as usize).min(buffer.len() * 4),
+                            )
+                        }
+                    };
                     match notifications_after_read(bytes, error, &path, &mut old) {
                         Ok(changes) if !changes.is_empty() => emit(changes),
-                        Ok(_) => {},
+                        Ok(_) => {}
                         Err(_) => {
                             emit(vec![Change::Disabled]);
                             break;
@@ -684,24 +816,28 @@ impl DirectoryWatcher {
                 }
             });
         match thread {
+            Ok(thread) if detached => Ok(Self {
+                stop,
+                thread: Some(thread),
+                detached,
+            }),
             Ok(thread) => {
                 if ready_rx.recv().is_ok() {
                     Ok(Self {
                         stop,
                         thread: Some(thread),
+                        detached,
                     })
                 } else {
                     let _ = thread.join();
-                    unsafe {
-                        CloseHandle(stop);
-                    }
                     Err(io::Error::other("Could not arm native directory watcher"))
                 }
             }
             Err(error) => {
-                unsafe {
-                    CloseHandle(stop);
-                    CloseHandle(directory);
+                if !detached {
+                    unsafe {
+                        CloseHandle(directory);
+                    }
                 }
                 Err(error)
             }
@@ -714,19 +850,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn network_paths_are_watched_without_blocking_the_caller() {
+        assert!(is_network_path(Path::new(r"\\nas\media")));
+        assert!(is_network_path(Path::new(r"\\?\UNC\nas\media\films")));
+        assert!(is_network_path(Path::new("//nas/media")));
+        assert!(!is_network_path(Path::new(r"\\?\C:\Windows")));
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        assert!(!is_network_path(&Path::new(&system).join("Windows")));
+    }
+
+    #[test]
+    fn dropping_a_network_watcher_never_waits_for_the_server() {
+        // A reserved-for-documentation address never answers; the watcher must
+        // still construct and drop at once, reporting failure asynchronously.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        let watcher = DirectoryWatcher::watch(Path::new(r"\\192.0.2.1\share"), move |changes| {
+            let _ = tx.send(changes);
+        })
+        .expect("network watchers construct without touching the server");
+        drop(watcher);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(rx.try_recv().is_err(), "no events after an immediate drop");
+    }
+
+    #[test]
     fn lost_buffers_rescan_and_rearm_without_pairing_a_stale_rename() {
         let root = Path::new("C:\\test");
         for error in [None, Some(ERROR_NOTIFY_ENUM_DIR)] {
             let mut pending = None;
-            notifications_after_read(&notification(4, "old.txt"), None, root, &mut pending).unwrap();
+            notifications_after_read(&notification(4, "old.txt"), None, root, &mut pending)
+                .unwrap();
             assert!(pending.is_some());
-            assert_eq!(notifications_after_read(&[], error, root, &mut pending).unwrap(), vec![Change::Rescan]);
+            assert_eq!(
+                notifications_after_read(&[], error, root, &mut pending).unwrap(),
+                vec![Change::Rescan]
+            );
             assert!(pending.is_none());
             // The same watch can continue immediately after either Windows
             // overflow form; the next new-name half is an insertion, not a
             // spurious rename from before the lost buffer.
-            assert_eq!(notifications_after_read(&notification(5, "new.txt"), None, root, &mut pending).unwrap(),
-                vec![Change::Upsert(root.join("new.txt"))]);
+            assert_eq!(
+                notifications_after_read(&notification(5, "new.txt"), None, root, &mut pending)
+                    .unwrap(),
+                vec![Change::Upsert(root.join("new.txt"))]
+            );
         }
     }
 
@@ -737,16 +905,31 @@ mod tests {
         assert!(notifications_after_read(&[], Some(6), root, &mut pending).is_err()); // ERROR_INVALID_HANDLE
         assert!(pending.is_none());
         pending = Some(root.join("old.txt"));
-        assert_eq!(notifications_after_read(&[0; 11], None, root, &mut pending).unwrap(), vec![Change::Rescan]);
+        assert_eq!(
+            notifications_after_read(&[0; 11], None, root, &mut pending).unwrap(),
+            vec![Change::Rescan]
+        );
         assert!(pending.is_none());
-        assert!(notifications_after_read(&notification(3, r"$Recycle.Bin\trash"), None, root, &mut pending).unwrap().is_empty());
-        assert_eq!(notifications_after_read(&notification(3, "normal.txt"), None, root, &mut pending).unwrap(),
-            vec![Change::Upsert(root.join("normal.txt"))]);
+        assert!(notifications_after_read(
+            &notification(3, r"$Recycle.Bin\trash"),
+            None,
+            root,
+            &mut pending
+        )
+        .unwrap()
+        .is_empty());
+        assert_eq!(
+            notifications_after_read(&notification(3, "normal.txt"), None, root, &mut pending)
+                .unwrap(),
+            vec![Change::Upsert(root.join("normal.txt"))]
+        );
     }
 
     #[test]
     fn cloud_tag_family_and_legacy_onedrive_are_guarded() {
-        for provider in 0..16 { assert!(is_cloud_reparse_tag(0x9000_001a | provider << 12)); }
+        for provider in 0..16 {
+            assert!(is_cloud_reparse_tag(0x9000_001a | provider << 12));
+        }
         assert!(is_cloud_reparse_tag(0x8000_0021));
         for tag in [0, 0xa000_000c, 0xa000_0003, 0x9000_001b, 0x9001_001a] {
             assert!(!is_cloud_reparse_tag(tag));
@@ -756,22 +939,48 @@ mod tests {
     #[test]
     fn recycle_notifications_are_ignored_but_boundary_moves_are_preserved() {
         let root = Path::new("C:\\");
-        assert!(parse_notifications(&notification(3, r"$recycle.bin\sid\trash"), root, &mut None).unwrap().is_empty());
-        assert!(parse_notifications(&notification(2, r"$Recycle\trash"), root, &mut None).unwrap().is_empty());
+        assert!(
+            parse_notifications(&notification(3, r"$recycle.bin\sid\trash"), root, &mut None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_notifications(&notification(2, r"$Recycle\trash"), root, &mut None)
+                .unwrap()
+                .is_empty()
+        );
         let mut old = None;
         parse_notifications(&notification(4, "document.txt"), root, &mut old).unwrap();
-        assert_eq!(parse_notifications(&notification(5, r"$Recycle.Bin\trash"), root, &mut old).unwrap(), vec![Change::Remove(root.join("document.txt"))]);
+        assert_eq!(
+            parse_notifications(&notification(5, r"$Recycle.Bin\trash"), root, &mut old).unwrap(),
+            vec![Change::Remove(root.join("document.txt"))]
+        );
         parse_notifications(&notification(4, r"$Recycle.Bin\trash"), root, &mut old).unwrap();
-        assert_eq!(parse_notifications(&notification(5, "restored.txt"), root, &mut old).unwrap(), vec![Change::Upsert(root.join("restored.txt"))]);
+        assert_eq!(
+            parse_notifications(&notification(5, "restored.txt"), root, &mut old).unwrap(),
+            vec![Change::Upsert(root.join("restored.txt"))]
+        );
         assert!(!is_recycle_path(Path::new(r"C:\$Recycle.Bin-backup\file")));
     }
     #[test]
     fn recursive_notifications_accept_nested_relative_paths_without_traversal() {
         let root = Path::new(r"C:\root");
-        assert!(matches!(parse_notifications(&notification(3, r"a\b\file.bin"), root, &mut None).unwrap().as_slice(),
-            [Change::Upsert(path)] if path == &root.join(r"a\b\file.bin")));
-        for path in [r"..\file", r"a\..\file", r"\rooted", r"a\\file", r"C:\file", r"a/../file"] {
-            assert!(parse_notifications(&notification(3, path), root, &mut None).is_err(), "{path}");
+        assert!(
+            matches!(parse_notifications(&notification(3, r"a\b\file.bin"), root, &mut None).unwrap().as_slice(),
+            [Change::Upsert(path)] if path == &root.join(r"a\b\file.bin"))
+        );
+        for path in [
+            r"..\file",
+            r"a\..\file",
+            r"\rooted",
+            r"a\\file",
+            r"C:\file",
+            r"a/../file",
+        ] {
+            assert!(
+                parse_notifications(&notification(3, path), root, &mut None).is_err(),
+                "{path}"
+            );
         }
     }
     #[test]
@@ -805,7 +1014,8 @@ mod tests {
     }
     #[test]
     fn malformed_buffers_are_rejected_without_out_of_bounds_reads() {
-        assert!(parse_directory_records(&[0; 87], &mut |_| {}).is_err());
+        let mut scratch = Vec::new();
+        assert!(parse_directory_records(&[0; 87], &mut scratch, &mut |_| {}).is_err());
         assert!(parse_notifications(&[0; 11], Path::new("C:\\"), &mut None).is_err());
         assert!(parse_notifications(
             &notification(1, "..\\escape.txt"),

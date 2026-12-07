@@ -2912,9 +2912,11 @@ impl Interactivity {
                 ) {
                     *scroll_offset = point(px(next[0]), px(next[1]));
                     if scroll_handle_state.wheel_scroll.is_active() {
-                        // Layout has no current view. Schedule the refresh for the
-                        // next frame rather than requesting paint-only animation here.
-                        window.on_next_frame(|window, _cx| window.refresh());
+                        // Notify only the view that owns this scroller. A window
+                        // refresh would bypass every cached view (sidebar,
+                        // inspector, other panes) and re-render the whole window
+                        // on each animation frame.
+                        window.request_animation_frame();
                     }
                 }
             }

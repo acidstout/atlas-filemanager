@@ -73,6 +73,14 @@ impl EntryDirectory {
             file_ids: Arc::default(),
         })
     }
+
+    /// Replace the directory-wide 128-bit file ID table in a single lock acquisition.
+    pub fn set_file_ids(&self, ids: Vec<u128>) {
+        *self
+            .file_ids
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ids;
+    }
 }
 
 /// A directory row occupies at most 64 bytes, including a small inline filename.
@@ -107,8 +115,12 @@ impl From<FileEntryData> for FileEntry {
 
 impl FileEntry {
     pub fn in_directory(data: FileEntryData, directory: Arc<EntryDirectory>) -> Self {
+        // `parent.join(name)` re-separates with `\` on Windows, so a `/`-separated
+        // remote path ("share/folder") must be kept verbatim or rclone/SMB sees
+        // one bogus name ("share\folder").
         let reconstructs = data.path.parent() == Some(directory.parent.as_path())
-            && data.path.file_name().and_then(std::ffi::OsStr::to_str) == Some(data.name.as_str());
+            && data.path.file_name().and_then(std::ffi::OsStr::to_str) == Some(data.name.as_str())
+            && !(cfg!(windows) && data.path.as_os_str().as_encoded_bytes().contains(&b'/'));
         let directory =
             if reconstructs && data.archive_root.is_none() && data.recycle_info.is_none() {
                 directory
@@ -131,6 +143,41 @@ impl FileEntry {
             directory,
             size_bytes: data.size.unwrap_or(0),
             file_id_index: u32::MAX,
+            flags,
+        }
+    }
+
+    /// Fast constructor for native directory enumeration where `name` is already
+    /// a direct child of `directory.parent` and `file_id_index` is pre-assigned
+    /// in a batch table, avoiding per-entry `PathBuf` allocations and `RwLock` writes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_native_entry(
+        name: CompactString,
+        kind: FileKind,
+        size: Option<u64>,
+        modified: Option<SystemTime>,
+        is_hidden: bool,
+        is_symlink: bool,
+        directory: Arc<EntryDirectory>,
+        attributes: u32,
+        file_id_index: u32,
+        reparse_tag: u32,
+    ) -> Self {
+        let mut flags = u16::from(kind == FileKind::Dir)
+            | (u16::from(kind == FileKind::Symlink || is_symlink) << 1)
+            | (u16::from(is_hidden) << 2)
+            | (u16::from(attributes & 1 != 0) << 3)
+            | (u16::from(attributes & (0x0040_0000 | 0x0004_0000 | 0x0000_1000) != 0) << 4)
+            | (u16::from(size.is_some()) << 5);
+        if reparse_tag & !0x0000_f000 == 0x9000_001a || reparse_tag == 0x8000_0021 {
+            flags |= 1 << 4;
+        }
+        Self {
+            name,
+            modified,
+            directory,
+            size_bytes: size.unwrap_or(0),
+            file_id_index,
             flags,
         }
     }
@@ -182,7 +229,10 @@ impl FileEntry {
                 .file_ids
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(index) = u32::try_from(ids.len()).ok().filter(|index| *index != u32::MAX) {
+            if let Some(index) = u32::try_from(ids.len())
+                .ok()
+                .filter(|index| *index != u32::MAX)
+            {
                 self.file_id_index = index;
                 ids.push(file_id);
             }
@@ -264,9 +314,7 @@ pub fn file_category(kind: &FileKind, ext: Option<&str>) -> &'static str {
                 "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "wma" | "opus" => {
                     "file_kind_audio"
                 }
-                "mp4" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "m4v" | "flv" => {
-                    "file_kind_video"
-                }
+                "mp4" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "m4v" | "flv" => "file_kind_video",
                 "rs" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "py"
                 | "pyw" | "go" | "java" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "cs"
                 | "csx" | "php" | "rb" | "swift" | "kt" | "kts" | "sh" | "bash" | "zsh"
@@ -280,15 +328,9 @@ pub fn file_category(kind: &FileKind, ext: Option<&str>) -> &'static str {
                 }
                 "doc" | "docx" | "odt" | "rtf" | "pdf" | "txt" | "md" | "markdown" | "rst"
                 | "tex" => "file_kind_document",
-                "xls" | "xlsx" | "csv" | "tsv" | "ods" | "numbers" => {
-                    "file_kind_spreadsheet"
-                }
-                "ppt" | "pptx" | "odp" | "key" => {
-                    "file_kind_presentation"
-                }
-                "exe" | "msi" | "app" | "dmg" | "deb" | "rpm" => {
-                    "file_kind_application"
-                }
+                "xls" | "xlsx" | "csv" | "tsv" | "ods" | "numbers" => "file_kind_spreadsheet",
+                "ppt" | "pptx" | "odp" | "key" => "file_kind_presentation",
+                "exe" | "msi" | "app" | "dmg" | "deb" | "rpm" => "file_kind_application",
                 _ => "file_kind_file",
             }
         }
@@ -364,7 +406,10 @@ mod tests {
 
     #[test]
     fn cloud_reparse_tags_are_preserved_in_the_compact_safety_bit() {
-        for tag in (0..16).map(|provider| 0x9000_001a | provider << 12).chain([0x8000_0021]) {
+        for tag in (0..16)
+            .map(|provider| 0x9000_001a | provider << 12)
+            .chain([0x8000_0021])
+        {
             let entry = FileEntry::from(data(PathBuf::from("root/cloud"), Some(42)))
                 .with_native_reparse_metadata(0x400, 0, tag);
             assert!(entry.is_cloud_placeholder(), "tag={tag:x}");
@@ -407,6 +452,13 @@ mod tests {
             PathBuf::from("root").join(std::ffi::OsString::from_wide(&[0xd800, 46, 116, 120, 116]));
         let entry = FileEntry::from(data(path.clone(), None));
         assert_eq!(entry.path(), path);
+    }
+
+    #[test]
+    fn remote_slash_path_keeps_its_separator() {
+        // SMB share "D", folder "seestar": rclone needs "D/seestar", not "D\seestar".
+        let entry = FileEntry::from(data(PathBuf::from("D/seestar"), None));
+        assert_eq!(entry.path().as_os_str(), "D/seestar");
     }
 
     #[cfg(unix)]

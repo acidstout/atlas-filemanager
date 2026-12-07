@@ -38,6 +38,12 @@ pub struct ToolInstallRequest {
     pub tool: ToolSpec,
 }
 
+/// Windows.Data.Pdf renders PDFs without the optional Poppler extension. Old
+/// installed document manifests must not block that fallback or download tools.
+fn native_pdf_preview(extension: &Extension, ext: &str) -> bool {
+    cfg!(windows) && extension.manifest.id == "document-previews" && ext.eq_ignore_ascii_case("pdf")
+}
+
 impl Registry {
     /// Build the registry: compiled-in builtins first, then every valid
     /// `extension.toml` under the extensions directory. `enabled` overrides the
@@ -121,6 +127,24 @@ impl Registry {
             .collect()
     }
 
+    /// Enabled declarative commands that opted into the Actions ring, accept
+    /// every path and have all their tools installed.
+    pub fn ring_commands(&self, paths: &[std::path::PathBuf]) -> Vec<(String, ExtCommand)> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        self.declarative_commands()
+            .into_iter()
+            .filter(|(_, command)| command.ring && self.required_tools(command).is_some())
+            .filter(|(_, command)| {
+                paths.iter().all(|path| {
+                    let extension = path.extension().and_then(|e| e.to_str());
+                    command.accepts.matches(extension, path.is_dir())
+                })
+            })
+            .collect()
+    }
+
     /// Resolve a specific command to a runnable `CommandRef`.
     pub fn command(&self, ext_id: &str, cmd_id: &str) -> Option<CommandRef> {
         let ext = self.get(ext_id)?;
@@ -158,6 +182,9 @@ impl Registry {
     /// `ext`. Returns the first match; required binaries must be present.
     pub fn previewer_for(&self, ext: &str) -> Option<CommandRef> {
         for extension in self.extensions.iter().filter(|e| e.enabled) {
+            if native_pdf_preview(extension, ext) {
+                continue;
+            }
             for cmd in &extension.manifest.commands {
                 if !cmd.preview {
                     continue;
@@ -176,6 +203,9 @@ impl Registry {
 
     pub fn missing_preview_tools_for(&self, ext: &str) -> Option<(String, Vec<String>)> {
         for extension in self.extensions.iter().filter(|e| e.enabled) {
+            if native_pdf_preview(extension, ext) {
+                continue;
+            }
             for cmd in &extension.manifest.commands {
                 if !cmd.preview || !cmd.accepts.matches(Some(ext), false) {
                     continue;
@@ -422,6 +452,33 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_pdf_does_not_require_tools_from_an_old_document_manifest() {
+        let manifest = Manifest::parse(
+            r#"
+id = "document-previews"
+name = "Document Previews"
+kind = "declarative"
+[[commands]]
+id = "pdf-preview"
+title = "PDF preview"
+preview = true
+accepts = { extensions = ["pdf"] }
+requires = ["atlas-test-poppler-not-installed"]
+"#,
+        )
+        .unwrap();
+        let mut registry = registry_with(manifest);
+        assert!(registry.previewer_for("pdf").is_none());
+        assert!(registry.missing_preview_tools_for("pdf").is_none());
+        assert!(registry.missing_preview_tools_for("PDF").is_none());
+        assert!(registry.missing_preview_tool_install_for("pdf").is_none());
+        // An unrelated third-party provider still reports its own requirements.
+        registry.extensions[0].manifest.id = "custom-pdf-provider".into();
+        assert!(registry.missing_preview_tools_for("pdf").is_some());
+    }
+
     #[test]
     fn icon_commands_are_palette_only_and_file_actions_remain_in_context_menu() {
         let manifest = Manifest::parse(include_str!(
@@ -453,6 +510,53 @@ accepts = { any = true }
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn ring_commands_need_opt_in_matching_paths_and_installed_tools() {
+        let manifest = Manifest::parse(
+            r#"
+id = "img"
+name = "Img"
+kind = "declarative"
+
+[[commands]]
+id = "ring-png"
+title = "Ring PNG"
+ring = true
+accepts = { extensions = ["png"] }
+run = "x {input}"
+
+[[commands]]
+id = "menu-only"
+title = "Menu only"
+accepts = { extensions = ["png"] }
+run = "x {input}"
+
+[[commands]]
+id = "needs-tool"
+title = "Needs tool"
+ring = true
+requires = ["definitely-not-installed-tool"]
+accepts = { extensions = ["png"] }
+run = "definitely-not-installed-tool {input}"
+"#,
+        )
+        .unwrap();
+        let registry = registry_with(manifest);
+        let png = [std::path::PathBuf::from("a.png")];
+        let ids: Vec<_> = registry
+            .ring_commands(&png)
+            .into_iter()
+            .map(|(_, c)| c.id)
+            .collect();
+        assert_eq!(ids, ["ring-png"]);
+        let mixed = [
+            std::path::PathBuf::from("a.png"),
+            std::path::PathBuf::from("b.jpg"),
+        ];
+        assert!(registry.ring_commands(&mixed).is_empty());
+        assert!(registry.ring_commands(&[]).is_empty());
     }
 
     #[test]

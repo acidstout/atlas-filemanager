@@ -32,6 +32,25 @@ use windows::{
 use crate::*;
 use gpui::*;
 
+#[derive(Clone)]
+pub(crate) struct LazyDropTargetHelper(Rc<std::cell::OnceCell<Option<IDropTargetHelper>>>);
+
+impl LazyDropTargetHelper {
+    pub(crate) fn new() -> Self {
+        Self(Rc::new(std::cell::OnceCell::new()))
+    }
+
+    pub(crate) fn get(&self) -> Option<&IDropTargetHelper> {
+        self.0
+            .get_or_init(|| unsafe {
+                CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
+                    .context("Error creating drop target helper.")
+                    .log_err()
+            })
+            .as_ref()
+    }
+}
+
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     raw_window_handles: Arc<RwLock<SmallVec<[SafeHwnd; 4]>>>,
@@ -42,10 +61,13 @@ pub struct WindowsPlatform {
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     direct_write_text_system: Option<Arc<DirectWriteTextSystem>>,
-    drop_target_helper: Option<IDropTargetHelper>,
+    drop_target_helper: Option<LazyDropTargetHelper>,
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
     invalidate_devices: Arc<AtomicBool>,
+    /// Newly created hardware GPU devices handed from the post-Frame-1 upgrade worker
+    /// to `VSyncProvider` after a WARP fast-boot.
+    upgraded_devices: Arc<parking_lot::Mutex<Option<DirectXDevices>>>,
     frame_demand: Arc<FrameDemand>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -110,15 +132,33 @@ impl WindowsPlatformState {
 
 impl WindowsPlatform {
     pub fn new(headless: bool) -> Result<Self> {
+        let t_platform = std::time::Instant::now();
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
+        let t_ole = t_platform.elapsed().as_millis();
         let (directx_devices, text_system, direct_write_text_system) = if !headless {
-            let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+            let t_dx = std::time::Instant::now();
+            let disable_warp = std::env::var("GPUI_DISABLE_WARP_BOOT")
+                .is_ok_and(|value| value == "true" || value == "1");
+            let devices = if disable_warp {
+                DirectXDevices::new().context("Creating DirectX devices")?
+            } else {
+                DirectXDevices::new_warp()
+                    .or_else(|err| {
+                        log::warn!("WARP fast-boot unavailable ({err:#}), falling back to hardware GPU");
+                        DirectXDevices::new()
+                    })
+                    .context("Creating DirectX devices")?
+            };
+            let dx_ms = t_dx.elapsed().as_millis();
+            let t_dw = std::time::Instant::now();
             let dw_text_system = Arc::new(
                 DirectWriteTextSystem::new(&devices)
                     .context("Error creating DirectWriteTextSystem")?,
             );
+            let dw_ms = t_dw.elapsed().as_millis();
+            log::info!("WindowsPlatform::new timings: ole={t_ole}ms dx={dx_ms}ms dwrite={dw_ms}ms");
             (
                 Some(devices),
                 dw_text_system.clone() as Arc<dyn PlatformTextSystem>,
@@ -131,6 +171,7 @@ impl WindowsPlatform {
                 None,
             )
         };
+        let t_after_dw = std::time::Instant::now();
         let (main_sender, main_receiver) = PriorityQueueReceiver::new();
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
@@ -180,11 +221,8 @@ impl WindowsPlatform {
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
 
-        let drop_target_helper: Option<IDropTargetHelper> = if !headless {
-            Some(unsafe {
-                CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
-                    .context("Error creating drop target helper.")?
-            })
+        let drop_target_helper: Option<LazyDropTargetHelper> = if !headless {
+            Some(LazyDropTargetHelper::new())
         } else {
             None
         };
@@ -193,6 +231,11 @@ impl WindowsPlatform {
         } else {
             HICON::default()
         };
+        log::info!(
+            "WindowsPlatform::new tail: msg_win={}ms total={}ms",
+            t_after_dw.elapsed().as_millis(),
+            t_platform.elapsed().as_millis()
+        );
 
         Ok(Self {
             inner,
@@ -209,6 +252,7 @@ impl WindowsPlatform {
             has_package_identity: has_package_identity(),
             drop_target_helper,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
+            upgraded_devices: Arc::new(parking_lot::Mutex::new(None)),
             frame_demand: Arc::new(FrameDemand::new()),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(SystemNotificationState::new()),
@@ -325,6 +369,7 @@ impl WindowsPlatform {
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let text_system = Arc::downgrade(direct_write_text_system);
         let invalidate_devices = self.invalidate_devices.clone();
+        let upgraded_devices = self.upgraded_devices.clone();
         let frame_demand = self.frame_demand.clone();
 
         std::thread::Builder::new()
@@ -332,6 +377,9 @@ impl WindowsPlatform {
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
                 while let Some(requested_windows) = frame_demand.wait() {
+                    if let Some(hw) = upgraded_devices.lock().take() {
+                        directx_device = hw;
+                    }
                     vsync_provider.wait_for_vsync();
                     if check_device_lost(&directx_device.device)
                         || invalidate_devices.fetch_and(false, Ordering::Acquire)
@@ -360,6 +408,87 @@ impl WindowsPlatform {
                 }
             })
             .unwrap();
+    }
+
+    fn begin_hardware_gpu_upgrade(&self) {
+        let is_warp = self
+            .inner
+            .state
+            .directx_devices
+            .borrow()
+            .as_ref()
+            .is_some_and(|devices| devices.is_warp);
+        if !is_warp {
+            return;
+        }
+        let Some(direct_write_text_system) = &self.direct_write_text_system else {
+            return;
+        };
+        let platform_window: SafeHwnd = self.handle.into();
+        let validation_number = self.inner.validation_number;
+        let all_windows = Arc::downgrade(&self.raw_window_handles);
+        let text_system = Arc::downgrade(direct_write_text_system);
+        let upgraded_devices = self.upgraded_devices.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("HardwareGpuUpgrade".to_owned())
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                let Ok(hw_devices) = DirectXDevices::new().log_err().ok_or(()) else {
+                    return;
+                };
+                // Precompile D3D11 shader pipelines off-thread so the UI thread swap
+                // finishes in milliseconds without stalling input or frames.
+                hw_devices.precompile_pipelines();
+                let init_ms = started.elapsed().as_millis();
+                *upgraded_devices.lock() = Some(hw_devices.clone());
+
+                let swap_started = std::time::Instant::now();
+                let lparam = LPARAM(&raw const hw_devices as isize);
+                unsafe {
+                    SendMessageW(
+                        platform_window.as_raw(),
+                        WM_GPUI_GPU_DEVICE_LOST,
+                        Some(WPARAM(validation_number)),
+                        Some(lparam),
+                    );
+                }
+                let snapshot: SmallVec<[SafeHwnd; 4]> = all_windows
+                    .upgrade()
+                    .map(|all| all.read().iter().copied().collect())
+                    .unwrap_or_default();
+                // Notify all windows first (sets `skip_draws = true` on the UI
+                // thread) so no active WARP draw can race with DirectWrite's
+                // GPU state swap.
+                for window in &snapshot {
+                    unsafe {
+                        SendMessageW(
+                            window.as_raw(),
+                            WM_GPUI_GPU_DEVICE_LOST,
+                            Some(WPARAM(validation_number)),
+                            Some(lparam),
+                        );
+                    }
+                }
+                if let Some(text_system) = text_system.upgrade() {
+                    text_system.handle_gpu_lost(&hw_devices).log_err();
+                }
+                for window in &snapshot {
+                    unsafe {
+                        SendMessageW(
+                            window.as_raw(),
+                            WM_GPUI_FORCE_UPDATE_WINDOW,
+                            Some(WPARAM(validation_number)),
+                            None,
+                        );
+                    }
+                }
+                log::info!(
+                    "Hardware GPU hot-swap complete (init={}ms, swap={}ms).",
+                    init_ms,
+                    swap_started.elapsed().as_millis()
+                );
+            });
     }
 }
 
@@ -455,6 +584,7 @@ impl Platform for WindowsPlatform {
         on_finish_launching();
         if !self.headless {
             self.begin_vsync_thread();
+            self.begin_hardware_gpu_upgrade();
         }
 
         let mut msg = MSG::default();
@@ -542,7 +672,11 @@ impl Platform for WindowsPlatform {
             .detach();
     }
 
-    fn activate(&self, _ignoring_other_apps: bool) {}
+    fn activate(&self, _ignoring_other_apps: bool) {
+        if let Some(hwnd) = self.raw_window_handles.read().last().copied() {
+            crate::window::force_foreground_window(hwnd.as_raw());
+        }
+    }
 
     fn hide(&self) {}
 
@@ -1208,7 +1342,7 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) executor: ForegroundExecutor,
     pub(crate) current_cursor: Option<HCURSOR>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
-    pub(crate) drop_target_helper: IDropTargetHelper,
+    pub(crate) drop_target_helper: LazyDropTargetHelper,
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,

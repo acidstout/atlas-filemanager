@@ -34,7 +34,44 @@ thread_local! {
     static COM_INITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+static GDIPLUS_KEPT_ALIVE: std::sync::Once = std::sync::Once::new();
+
+/// Keep GDI+ initialized for the lifetime of the process so third-party shell
+/// thumbnail handlers never deadlock on `GdiplusStartup`/`GdiplusShutdown`
+/// inside `DllMain` loader lock.
+fn keep_gdiplus_alive() {
+    GDIPLUS_KEPT_ALIVE.call_once(|| unsafe {
+        #[repr(C)]
+        struct GdiplusStartupInput {
+            version: u32,
+            debug_event_callback: usize,
+            suppress_background_thread: i32,
+            suppress_external_codecs: i32,
+        }
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let dll: Vec<u16> = "gdiplus.dll\0".encode_utf16().collect();
+        if let Ok(module) = LoadLibraryW(PCWSTR(dll.as_ptr())) {
+            if let Some(proc) = GetProcAddress(module, windows::core::s!("GdiplusStartup")) {
+                let startup: unsafe extern "system" fn(
+                    *mut usize,
+                    *const GdiplusStartupInput,
+                    *mut core::ffi::c_void,
+                ) -> i32 = std::mem::transmute(proc);
+                let mut token: usize = 0;
+                let input = GdiplusStartupInput {
+                    version: 1,
+                    debug_event_callback: 0,
+                    suppress_background_thread: 0,
+                    suppress_external_codecs: 0,
+                };
+                let _ = startup(&mut token, &input, std::ptr::null_mut());
+            }
+        }
+    });
+}
+
 fn ensure_com_init() {
+    keep_gdiplus_alive();
     COM_INITED.with(|flag| {
         if !flag.get() {
             // S_FALSE (already initialized on this thread) is fine — we ignore it.
@@ -50,8 +87,13 @@ fn ensure_com_init() {
 pub(crate) fn recycle_bin_contains_items() -> Option<bool> {
     use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
     ensure_com_init();
-    let mut info = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
-    unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info).ok()?; }
+    let mut info = SHQUERYRBINFO {
+        cbSize: size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SHQueryRecycleBinW(PCWSTR::null(), &mut info).ok()?;
+    }
     Some(info.i64NumItems > 0)
 }
 
@@ -68,7 +110,9 @@ pub(crate) fn recycle_bin_contains_items() -> Option<bool> {
 /// The caller falls back to the file-type glyph on `None`, matching the
 /// existing behavior for unknown formats.
 pub fn shell_thumbnail(path: &Path, max_edge: u32) -> Option<(Vec<u8>, usize, usize)> {
-    if atlas_core::vault::live::is_private(path) { return None; }
+    if atlas_core::vault::live::is_private(path) {
+        return None;
+    }
     let (pixels, w, h) = shell_image(path, max_edge, SIIGBF_THUMBNAILONLY)?;
     Some(trim_black_bars(pixels, w, h, &path.display().to_string()))
 }
@@ -76,8 +120,12 @@ pub fn shell_thumbnail(path: &Path, max_edge: u32) -> Option<(Vec<u8>, usize, us
 /// Extract the best Shell image for a folder: thumbnail/custom icon when Windows
 /// has one, otherwise the Shell icon.
 pub fn shell_thumbnail_or_icon(path: &Path, max_edge: u32) -> Option<(Vec<u8>, usize, usize)> {
-    if atlas_core::vault::live::is_private(path) { return None; }
-    if atlas_core::fs::preview::is_cloud_placeholder(path) { return None; }
+    if atlas_core::vault::live::is_private(path) {
+        return None;
+    }
+    if atlas_core::fs::preview::is_cloud_placeholder(path) {
+        return None;
+    }
     let (pixels, w, h) = shell_image_from_parsing_name(&path.to_string_lossy(), max_edge, 0)?;
     Some(clean_shell_image(pixels, w, h, &path.display().to_string()))
 }
@@ -86,7 +134,9 @@ pub fn shell_thumbnail_or_icon(path: &Path, max_edge: u32) -> Option<(Vec<u8>, u
 /// folder content peek). Returned untrimmed so the bitmap stays square — cropping
 /// to the visible bbox made folder icons render narrow.
 pub fn shell_icon_only(path: &Path, max_edge: u32) -> Option<(Vec<u8>, usize, usize)> {
-    if atlas_core::fs::preview::is_cloud_placeholder(path) { return None; }
+    if atlas_core::fs::preview::is_cloud_placeholder(path) {
+        return None;
+    }
     shell_image_from_parsing_name(&path.to_string_lossy(), max_edge, SIIGBF_ICONONLY)
 }
 
@@ -97,7 +147,9 @@ pub fn shell_icon_only(path: &Path, max_edge: u32) -> Option<(Vec<u8>, usize, us
 /// `compact` (per-file icons: exe/lnk/no-extension…) produces only 32 + 64 to keep
 /// memory and CPU small when a directory has thousands of unique icons.
 pub fn shell_icon_tiers(path: &Path, compact: bool) -> Vec<(Vec<u8>, usize, usize)> {
-    let Some((full, fw, fh)) = shell_icon_only(path, 256) else { return Vec::new() };
+    let Some((full, fw, fh)) = shell_icon_only(path, 256) else {
+        return Vec::new();
+    };
     let Some(src) = image::RgbaImage::from_raw(fw as u32, fh as u32, full.clone()) else {
         return Vec::new();
     };
@@ -118,12 +170,18 @@ fn resize_tier(src: &image::RgbaImage, edge: u32) -> (Vec<u8>, usize, usize) {
     let mut pm = src.clone();
     for px in pm.pixels_mut() {
         let a = px[3] as u32;
-        for c in 0..3 { px[c] = ((px[c] as u32 * a + 127) / 255) as u8; }
+        for c in 0..3 {
+            px[c] = ((px[c] as u32 * a + 127) / 255) as u8;
+        }
     }
     let mut out = image::imageops::resize(&pm, edge, edge, image::imageops::FilterType::Lanczos3);
     for px in out.pixels_mut() {
         let a = px[3] as u32;
-        if a > 0 { for c in 0..3 { px[c] = ((px[c] as u32 * 255 + a / 2) / a).min(255) as u8; } }
+        if a > 0 {
+            for c in 0..3 {
+                px[c] = ((px[c] as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
     }
     let (w, h) = (out.width() as usize, out.height() as usize);
     (out.into_raw(), w, h)
@@ -333,7 +391,9 @@ fn crop_rgba(pixels: &[u8], w: usize, x: usize, y: usize, crop_w: usize, crop_h:
 }
 
 fn shell_image(path: &Path, max_edge: u32, flags: i32) -> Option<(Vec<u8>, usize, usize)> {
-    if atlas_core::fs::preview::is_cloud_placeholder(path) { return None; }
+    if atlas_core::fs::preview::is_cloud_placeholder(path) {
+        return None;
+    }
     shell_image_from_parsing_name(&path.to_string_lossy(), max_edge, flags)
 }
 
@@ -449,7 +509,7 @@ mod tests {
 
     #[test]
     fn test_shell_thumbnail_video() {
-        let video = Path::new(r"C:\Users\user\Videos\2025-06-30 11-20-28.mp4");
+        let video = Path::new(r"C:\Users\fzemi\Videos\2025-06-30 11-20-28.mp4");
         if !video.exists() {
             return;
         }
@@ -457,12 +517,13 @@ mod tests {
         let thumb = shell_thumbnail(video, 256);
         let elapsed = t0.elapsed();
         println!("shell_thumbnail took: {:?}", elapsed);
-        assert!(thumb.is_some(), "Expected thumbnail from Windows Shell for video");
+        assert!(
+            thumb.is_some(),
+            "Expected thumbnail from Windows Shell for video"
+        );
         let (rgba, w, h) = thumb.unwrap();
         println!("Thumb dims: {}x{}, bytes: {}", w, h, rgba.len());
         assert!(w > 0 && h > 0);
         assert_eq!(rgba.len(), w * h * 4);
     }
 }
-
-

@@ -44,16 +44,21 @@ pub(crate) const COMMANDS: &[CommandMeta] = &[
     CommandMeta::remappable("pane.focus-below", Some("ctrl-alt-down")),
     CommandMeta::remappable("pane.even-siblings", None),
     CommandMeta::remappable("pane.even-all", None),
+    CommandMeta::remappable("pane.move-left", Some("ctrl-alt-shift-left")),
+    CommandMeta::remappable("pane.move-right", Some("ctrl-alt-shift-right")),
+    CommandMeta::remappable("pane.move-above", Some("ctrl-alt-shift-up")),
+    CommandMeta::remappable("pane.move-below", Some("ctrl-alt-shift-down")),
     CommandMeta::remappable("nav.back", Some("alt-left")),
     CommandMeta::remappable("nav.forward", Some("alt-right")),
     CommandMeta::remappable("nav.parent", Some("alt-up")),
     CommandMeta::remappable("nav.goto", Some("ctrl-k")),
     CommandMeta::remappable("nav.refresh", Some("f5")),
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     CommandMeta::remappable("nav.recycle-bin", None),
     CommandMeta::remappable("view.hidden", Some("ctrl-.")),
     CommandMeta::remappable("view.vim-mode", None),
     CommandMeta::remappable("view.inspector", Some("ctrl-i")),
+    CommandMeta::remappable("view.quick-look", Some("space")),
     CommandMeta::remappable("view.branch-view", Some("ctrl-b")),
     CommandMeta::remappable("view.sidebar", None),
     CommandMeta::remappable("view.sidebar-collapse", Some("ctrl-alt-b")),
@@ -62,6 +67,11 @@ pub(crate) const COMMANDS: &[CommandMeta] = &[
     CommandMeta::remappable("view.list", None),
     CommandMeta::remappable("view.miller", None),
     CommandMeta::remappable("view.tree", None),
+    CommandMeta::remappable("view.sort-name", None),
+    CommandMeta::remappable("view.sort-modified", None),
+    CommandMeta::remappable("view.sort-size", None),
+    CommandMeta::remappable("view.sort-type", None),
+    CommandMeta::remappable("view.sort-reverse", None),
     CommandMeta::remappable("view.group-none", None),
     CommandMeta::remappable("view.group-date", None),
     CommandMeta::remappable("view.group-size", None),
@@ -176,5 +186,12 @@ mod tests {
     fn vim_mode_command_is_registered_and_remappable() {
         assert_eq!(default_command_shortcut("view.vim-mode"), None);
         assert!(command_remappable("view.vim-mode"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recycle_bin_command_can_be_remapped_on_linux() {
+        assert_eq!(default_command_shortcut("nav.recycle-bin"), None);
+        assert!(command_remappable("nav.recycle-bin"));
     }
 }
