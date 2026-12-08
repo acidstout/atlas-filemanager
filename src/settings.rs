@@ -32,11 +32,28 @@ pub enum Folders {
     Mixed,
 }
 
+/// Size of the toolbar glyphs.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum ToolbarIcons {
+    #[default]
+    Small,
+    Medium,
+    Large,
+}
+
+impl ToolbarIcons {
+    /// Glyph size in 96-dpi pixels.
+    pub fn px(self) -> i32 {
+        [16, 20, 24][self as usize]
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Settings {
     pub theme: Theme,
     pub language: Language,
+    pub toolbar_icons: ToolbarIcons,
     /// Open this folder at start instead of restoring the last session's tabs.
     pub start_folder: Option<PathBuf>,
     pub show_hidden: bool,
@@ -51,7 +68,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: Theme::System, language: Language::System, start_folder: None, show_hidden: false, show_empty_drives: false, folders: Folders::First, auto_sizes: false, log: false }
+        Self { theme: Theme::System, language: Language::System, toolbar_icons: ToolbarIcons::Small, start_folder: None, show_hidden: false, show_empty_drives: false, folders: Folders::First, auto_sizes: false, log: false }
     }
 }
 

@@ -15,8 +15,10 @@ use crate::{app_now, app_ref, scale, theme, with_app};
 
 pub const CLASS: windows_sys::core::PCWSTR = w!("HyasTools");
 const WM_MOUSELEAVE: u32 = 0x02A3;
-/// Height in 96-dpi units.
-pub const HEIGHT: i32 = 32;
+/// Toolbar height in 96-dpi units for glyphs of `icon` px.
+pub fn height(icon: i32) -> i32 {
+    icon + 16
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -77,8 +79,8 @@ pub fn register(instance: windows_sys::Win32::Foundation::HINSTANCE) {
 /// Button rectangles for a toolbar of client size `w` x `h`. The last button
 /// (Split) sits at the right end; buttons that would reach it are left out
 /// (empty rect) in narrow panes.
-fn rects(dpi: u32, w: i32, h: i32) -> [RECT; BUTTONS.len()] {
-    let size = scale(28, dpi);
+fn rects(dpi: u32, icon: i32, w: i32, h: i32) -> [RECT; BUTTONS.len()] {
+    let size = scale(icon + 12, dpi);
     let top = (h - size) / 2;
     let mut x = scale(2, dpi);
     let mut out = [RECT { left: 0, top: 0, right: 0, bottom: 0 }; BUTTONS.len()];
@@ -134,8 +136,8 @@ pub fn retitle(tools: HWND, tips: HWND) {
 }
 
 /// Tooltip areas follow the buttons after a layout / DPI change.
-pub fn sync_tips(tools: HWND, tips: HWND, dpi: u32, w: i32, h: i32) {
-    for (i, rc) in rects(dpi, w, h).into_iter().enumerate() {
+pub fn sync_tips(tools: HWND, tips: HWND, dpi: u32, icon: i32, w: i32, h: i32) {
+    for (i, rc) in rects(dpi, icon, w, h).into_iter().enumerate() {
         // SAFETY: TTTOOLINFOW is sized and lives for the call.
         unsafe {
             let mut info: TTTOOLINFOW = std::mem::zeroed();
@@ -150,9 +152,9 @@ pub fn sync_tips(tools: HWND, tips: HWND, dpi: u32, w: i32, h: i32) {
 
 /// Glyphs are drawn this many times larger, then averaged down to an alpha mask:
 /// GDI's own small grayscale antialiasing looks thin and ragged.
-const OVERSAMPLE: i32 = 4;
+const OVERSAMPLE: i32 = 8;
 /// Edge contrast of the glyph masks (1 = plain box filter).
-const SHARPEN: f32 = 2.0;
+const SHARPEN: f32 = 1.4;
 
 /// A glyph's coverage mask (0..=255) at a button size: glyph, w, h, mask.
 type Mask = (char, i32, i32, Vec<u8>);
@@ -162,14 +164,14 @@ thread_local! {
     static MASKS: RefCell<(u32, Vec<Mask>)> = const { RefCell::new((0, Vec::new())) };
 }
 
-/// How far each stroke is widened per side, in oversampled pixels (1 = a quarter pixel at 96 dpi).
+/// How far each stroke is widened per side, in oversampled pixels (a quarter pixel).
 fn widen(dpi: u32) -> i32 {
-    ((dpi as i32 + 48) / 96).max(1)
+    ((dpi as i32 * OVERSAMPLE / 4 + 48) / 96).max(1)
 }
 
 /// White glyph on black at OVERSAMPLE size, stamped around a small disc to
 /// thicken the strokes, then box-filtered down to `w` x `h` coverage.
-unsafe fn render_mask(ch: char, w: i32, h: i32, dpi: u32) -> Vec<u8> {
+unsafe fn render_mask(ch: char, w: i32, h: i32, dpi: u32, icon: i32) -> Vec<u8> {
     let (bw, bh) = (w * OVERSAMPLE, h * OVERSAMPLE);
     let dc = CreateCompatibleDC(null_mut());
     let mut info: BITMAPINFO = std::mem::zeroed();
@@ -186,7 +188,7 @@ unsafe fn render_mask(ch: char, w: i32, h: i32, dpi: u32) -> Vec<u8> {
         return mask;
     }
     let old_bitmap = SelectObject(dc, dib); // a new DIB section is all zero: black
-    let font = CreateFontW(-scale(16, dpi) * OVERSAMPLE, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, ANTIALIASED_QUALITY as u32, 0, w!("Segoe MDL2 Assets"));
+    let font = CreateFontW(-scale(icon, dpi) * OVERSAMPLE, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, ANTIALIASED_QUALITY as u32, 0, w!("Segoe MDL2 Assets"));
     let old_font = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, 0x00FF_FFFF);
@@ -223,7 +225,7 @@ unsafe fn render_mask(ch: char, w: i32, h: i32, dpi: u32) -> Vec<u8> {
 }
 
 /// Blend glyph `ch` in `color` (COLORREF) centred into `r`.
-unsafe fn draw_glyph(hdc: HDC, ch: char, r: &RECT, color: u32, dpi: u32) {
+unsafe fn draw_glyph(hdc: HDC, ch: char, r: &RECT, color: u32, dpi: u32, icon: i32) {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     if w <= 0 || h <= 0 {
         return;
@@ -236,7 +238,7 @@ unsafe fn draw_glyph(hdc: HDC, ch: char, r: &RECT, color: u32, dpi: u32) {
         if let Some((_, _, _, mask)) = m.1.iter().find(|(c, mw, mh, _)| *c == ch && *mw == w && *mh == h) {
             return mask.clone();
         }
-        let mask = render_mask(ch, w, h, dpi);
+        let mask = render_mask(ch, w, h, dpi, icon);
         m.1.push((ch, w, h, mask.clone()));
         mask
     });
@@ -292,7 +294,8 @@ unsafe fn paint(hwnd: HWND, pane: usize) {
     } else {
         (theme::rgb(229, 229, 229), theme::rgb(204, 204, 204), theme::rgb(200, 200, 200), theme::rgb(100, 100, 100), theme::rgb(215, 215, 215))
     };
-    let rects = rects(dpi, rc.right, rc.bottom);
+    let icon = app.ctx.settings.toolbar_icons.px();
+    let rects = rects(dpi, icon, rc.right, rc.bottom);
     for (i, (b, r)) in BUTTONS.iter().zip(rects.iter()).enumerate() {
         if r.right == r.left {
             continue; // no room in this pane
@@ -316,7 +319,7 @@ unsafe fn paint(hwnd: HWND, pane: usize) {
             (true, Some((r, g, bl))) if dark => theme::rgb(r.saturating_add(40), g.saturating_add(40), bl.saturating_add(40)),
             (true, Some((r, g, bl))) => theme::rgb(r, g, bl),
         };
-        draw_glyph(hdc, b.1, r, color, dpi);
+        draw_glyph(hdc, b.1, r, color, dpi, icon);
         // Separators only between shown groups; Split at the far end has none.
         if i + 2 < BUTTONS.len() && BUTTONS[i + 1].4 != b.4 && rects[i + 1].right > rects[i + 1].left {
             let x = (r.right + rects[i + 1].left) / 2;
@@ -334,7 +337,7 @@ unsafe fn button_at(hwnd: HWND, x: i32, y: i32) -> Option<usize> {
     let app = app_ref(GetParent(hwnd))?;
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rc);
-    rects(app.ctx.dpi, rc.right, rc.bottom).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+    rects(app.ctx.dpi, app.ctx.settings.toolbar_icons.px(), rc.right, rc.bottom).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
 }
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -395,7 +398,7 @@ mod tests {
 
     #[test]
     fn groups_are_separated_and_buttons_do_not_overlap() {
-        let r = rects(96, 1000, 32);
+        let r = rects(96, 16, 1000, 32);
         for i in 1..r.len() - 1 {
             let gap = r[i].left - r[i - 1].right;
             let expected = if BUTTONS[i].4 != BUTTONS[i - 1].4 { 2 + 17 } else { 2 };
@@ -404,7 +407,7 @@ mod tests {
         let last = BUTTONS.len() - 1;
         assert_eq!(r[last].right, 1000 - 2, "Split sits at the right end");
         // Narrow pane: Split stays, buttons that would reach it are dropped.
-        let n = rects(96, 200, 32);
+        let n = rects(96, 16, 200, 32);
         assert_eq!(n[last].right, 198);
         let shown: Vec<_> = n[..last].iter().filter(|r| r.right > r.left).collect();
         assert!(!shown.is_empty() && shown.len() < last);

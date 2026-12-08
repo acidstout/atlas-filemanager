@@ -12,7 +12,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::settings::{Folders, Language, Settings, Theme};
+use crate::settings::{Folders, Language, Settings, Theme, ToolbarIcons};
 use crate::tr::{self, t};
 use crate::{scale, shell::wide, theme};
 
@@ -36,6 +36,7 @@ const SS_CENTERIMAGE: u32 = 0x200;
 struct State {
     theme: HWND,
     language: HWND,
+    icons: HWND,
     start: HWND,
     folder: HWND,
     browse: HWND,
@@ -86,6 +87,7 @@ impl State {
         Settings {
             theme: [Theme::System, Theme::Light, Theme::Dark][selected(self.theme).min(2)],
             language: [Language::System, Language::English, Language::German][selected(self.language).min(2)],
+            toolbar_icons: [ToolbarIcons::Small, ToolbarIcons::Medium, ToolbarIcons::Large][selected(self.icons).min(2)],
             start_folder: (selected(self.start) == 1 && !folder.trim().is_empty()).then(|| PathBuf::from(folder.trim())),
             folders: [Folders::First, Folders::Last, Folders::Mixed][selected(self.folders).min(2)],
             show_hidden: checked(self.hidden),
@@ -172,8 +174,8 @@ pub fn show(owner: HWND, current: &Settings, font: HFONT, dpi: u32, dark: bool) 
         let s = |v: i32| scale(v, dpi);
         let (pad, row, label_w) = (s(14), s(30), s(150));
         let width = s(560);
-        // Rows: 2 headers + 2 + 1 header + 4 (start, folder, folders, hidden) + header + 2 + buttons.
-        let height = pad * 2 + row * 15 + s(20);
+        // Rows: 2 headers + 3 + 1 header + 4 (start, folder, folders, hidden) + header + 2 + buttons.
+        let height = pad * 2 + row * 16 + s(24);
         let mut frame = RECT { left: 0, top: 0, right: width, bottom: height };
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         AdjustWindowRectEx(&mut frame, style, 0, WS_EX_DLGMODALFRAME);
@@ -226,6 +228,9 @@ pub fn show(owner: HWND, current: &Settings, font: HFONT, dpi: u32, dark: bool) 
         let system_name = if tr::system() == tr::Lang::German { "Deutsch" } else { "English" };
         let languages = [format!("{} ({system_name})", t("Like Windows")), "English".to_owned(), "Deutsch".to_owned()];
         let language_combo = combo(y, &languages, current.language as usize, 0);
+        y += row + s(4);
+        label(y, t("Toolbar icons:"));
+        let icons_combo = combo(y, &words(&["Small", "Medium", "Large"]), current.toolbar_icons as usize, 0);
         y += row + s(10);
 
         header(y, t("Folders"));
@@ -271,6 +276,7 @@ pub fn show(owner: HWND, current: &Settings, font: HFONT, dpi: u32, dark: bool) 
         let mut state = State {
             theme: theme_combo,
             language: language_combo,
+            icons: icons_combo,
             start: start_combo,
             folder: folder_edit,
             browse,

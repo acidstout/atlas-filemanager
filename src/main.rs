@@ -760,9 +760,10 @@ impl App {
                 place(p.crumbs, r.left + pad, strip + pad, inner - search_w, address);
                 place(p.search, r.right - pad - search_w, strip + pad, search_w, address);
                 let tools_y = strip + pad + address + scale(2, dpi);
-                let tools_h = scale(toolbar::HEIGHT, dpi);
+                let icon = self.ctx.settings.toolbar_icons.px();
+                let tools_h = scale(toolbar::height(icon), dpi);
                 place(p.tools, r.left + pad, tools_y, r.right - r.left - 2 * pad, tools_h);
-                toolbar::sync_tips(p.tools, p.tips, dpi, r.right - r.left - 2 * pad, tools_h);
+                toolbar::sync_tips(p.tools, p.tips, dpi, icon, r.right - r.left - 2 * pad, tools_h);
                 let top = tools_y + tools_h + scale(2, dpi);
                 place(p.list, r.left, top, r.right - r.left, (r.bottom - top).max(0));
                 if p.grid.view == grid::View::Content {
@@ -900,6 +901,9 @@ impl App {
         if new.show_empty_drives != old.show_empty_drives && new.lang() == old.lang() {
             // (a language change already re-collects the sidebar)
             sidebar::collect_async(self.ctx.hwnd, WM_SIDEBAR, self.ctx.quick.clone(), false, new.show_empty_drives);
+        }
+        if new.toolbar_icons != old.toolbar_icons {
+            self.layout();
         }
         if new.show_hidden != old.show_hidden || new.folders != old.folders {
             for i in 0..self.panes.len() {

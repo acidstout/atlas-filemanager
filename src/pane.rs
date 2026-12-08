@@ -11,8 +11,8 @@ use crate::model::file_entry::{FileEntry, FileKind, SortColumn, SortDir};
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, InvalidateRect, ScreenToClient, SetBkMode,
-    SetTextColor, UpdateWindow, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
+    ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, InvalidateRect,
+    ScreenToClient, SetBkMode, SetTextColor, UpdateWindow, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::UI::Controls::*;
@@ -1664,6 +1664,21 @@ impl Pane {
                     let brush = CreateSolidBrush(background);
                     FillRect(hdc, &row_rc, brush);
                     DeleteObject(brush);
+                    if background == theme::DARK.window && theme::is_windows_11() {
+                        // Windows 11's list theme draws column lines only below the last
+                        // row; continue them through the plain rows.
+                        let line = CreateSolidBrush(theme::rgb(59, 59, 59));
+                        for column in 1..=self.column_count() {
+                            let mut cell: RECT = std::mem::zeroed();
+                            cell.top = (column.min(self.column_count() - 1)) as i32;
+                            cell.left = LVIR_BOUNDS as i32;
+                            send(self.list, LVM_GETSUBITEMRECT, row, (&raw mut cell) as isize);
+                            let edge = if column == self.column_count() { cell.right } else { cell.left };
+                            let rc = RECT { left: edge - 1, top: row_rc.top, right: edge, bottom: row_rc.bottom };
+                            FillRect(hdc, &rc, line);
+                        }
+                        DeleteObject(line);
+                    }
                     let mut icon: RECT = std::mem::zeroed();
                     icon.left = LVIR_ICON as i32;
                     send(self.list, LVM_GETITEMRECT, row, (&raw mut icon) as isize);

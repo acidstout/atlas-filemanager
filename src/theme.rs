@@ -12,7 +12,7 @@ use windows_sys::core::{w, BOOL, PCWSTR};
 use windows_sys::Win32::Foundation::{COLORREF, HWND};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
-use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 use windows_sys::Win32::UI::Controls::SetWindowTheme;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NCACTIVATE};
@@ -89,6 +89,29 @@ pub fn system_prefers_dark() -> bool {
         )
     };
     status == 0 && value == 0
+}
+
+/// Windows 11 (build 22000 or later), read once from the registry.
+pub fn is_windows_11() -> bool {
+    static WIN11: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WIN11.get_or_init(|| {
+        let mut buf = [0u16; 16];
+        let mut size = (buf.len() * 2) as u32;
+        // SAFETY: valid key/value names and an output buffer of `size` bytes.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                w!("Software\\Microsoft\\Windows NT\\CurrentVersion"),
+                w!("CurrentBuildNumber"),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        status == 0 && String::from_utf16_lossy(&buf[..len]).parse::<u32>().is_ok_and(|build| build >= 22000)
+    })
 }
 
 unsafe fn uxtheme(ordinal: usize) -> Option<unsafe extern "system" fn() -> isize> {

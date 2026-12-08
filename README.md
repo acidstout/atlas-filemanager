@@ -92,7 +92,7 @@ On idle CPU: once Hyas has settled it uses no CPU at all. About 40 seconds after
 **Look and language**
 - Light and dark themes, or follow Windows, including dark title bars, lists, scroll bars and the options dialog.
 - English and German, matching the Windows display language by default. Shell texts come from Windows itself.
-- Per-monitor DPI awareness, so everything stays sharp on mixed-DPI setups, and toolbar icons drawn from Segoe MDL2 with proper alpha blending.
+- Per-monitor DPI awareness, so everything stays sharp on mixed-DPI setups, and toolbar icons drawn from Segoe MDL2 with 8x oversampling and proper alpha blending, in three sizes (Options).
 
 ### Keyboard shortcuts
 
